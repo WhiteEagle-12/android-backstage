@@ -30,7 +30,7 @@ export function budgetMs(name) {
 export const CONTRACT = JSON.parse(fs.readFileSync(path.join(__dirname, "tool-contract.json"), "utf8"));
 export const TOOLS = CONTRACT.map(t=>[t.name,t.description,t.inputSchema.properties]);
 export function toolSchema(args) { return {type:'object',properties:args,additionalProperties:false}; }
-const DESTRUCTIVE_TOOLS = new Set(['android.shell', 'android.install', 'android.file', 'android.developer', 'android.maintenance', 'android.device', 'android.open', 'android.tap', 'android.type', 'android.key', 'android.gesture', 'android.sequence', 'android.notification']);
+const DESTRUCTIVE_TOOLS = new Set(['android.task', 'android.personal', 'android.events', 'android.artifact', 'android.shell', 'android.install', 'android.file', 'android.developer', 'android.maintenance', 'android.device', 'android.open', 'android.tap', 'android.type', 'android.key', 'android.gesture', 'android.sequence', 'android.notification']);
 const OPEN_WORLD_TOOLS = new Set(['android.open', 'android.file', 'android.install', 'android.events', 'android.shell']);
 export function toolAnnotations(name, readOnly = false) {
   const dotName = String(name || '').replace(/^android_/, 'android.');

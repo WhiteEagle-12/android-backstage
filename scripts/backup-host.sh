@@ -73,8 +73,8 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Copy first so the archive is a consistent point in time even while services write.
 mkdir -p "$TMP/snap"
-[ -d "$WORK_DIR" ] && rsync -a --exclude 'artifacts/' "$WORK_DIR/" "$TMP/snap/work/"
-[ -d "$RELAY_DIR" ] && rsync -a --exclude 'files/' --exclude 'uploads/' "$RELAY_DIR/" "$TMP/snap/relay/"
+[ -d "$WORK_DIR" ] && rsync -a --exclude 'artifacts/' --exclude '*.tmp' --exclude '*.key' --exclude '*.requests/' --exclude 'calls.jsonl' --exclude 'approval.json' "$WORK_DIR/" "$TMP/snap/work/"
+[ -d "$RELAY_DIR" ] && rsync -a --exclude 'files/' --exclude 'jobs/' --exclude '*.tmp' --exclude '*.key' --exclude 'uploads/' --exclude 'first-api-key.txt' --exclude 'dashboard-activity.json' --exclude 'webhooks.json' "$RELAY_DIR/" "$TMP/snap/relay/"
 tar -C "$TMP/snap" -czf - . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$KEY_FILE" -out "$TMP/$NAME"
 sha256sum "$TMP/$NAME" | cut -d' ' -f1 >"$TMP/$NAME.sha256"
 

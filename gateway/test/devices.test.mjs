@@ -1,3 +1,4 @@
+import http from 'node:http';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -410,4 +411,144 @@ test('the hosted handler applies aliases, times every call and explains older ph
   assert.equal(bright.structuredContent.code,'app_update_required');
   // A market: URL opens as a VIEW intent on every phone version.
   await h.call(token,'android_open',{device:'phone',sessionId,url:'market://details?id=org.videolan.vlc'},phone,call=>{assert.deepEqual(call.arguments.intent,{action:'android.intent.action.VIEW',data:'market://details?id=org.videolan.vlc'});assert.ok(!('url' in call.arguments));return {outcome:'succeeded'};});
+}));
+
+test('pausing an assistant also pauses saved receipts and outstanding transfers',async t=>withRelay(async ctx=>{
+  const h=await harness(t,ctx);
+  const {token}=await h.enrollFirst(await h.register('http://localhost:1455/callback','Codex'),'Test phone');
+  const grantId=fs.readdirSync(h.directory).find(f=>/^grant_.*\.json$/.test(f)).slice(0,-5);
+  const input={requestId:crypto.randomUUID(),name:'fixture.txt',size:1,sha256:crypto.createHash('sha256').update('x').digest('hex')};
+  const begin=async()=>(await h.call(token,'android_artifact_begin',input)).structuredContent;
+  const receipt=await begin();
+  const url=h.endpoint+'/work/artifacts/'+receipt.artifactId;
+  const headers={Authorization:'Bearer '+receipt.uploadToken};
+  const pause=async paused=>assert.equal((await h.post('/work/account/pause',{grantId,paused})).status,200);
+  await pause(true);
+  assert.equal((await begin()).code,'assistant_paused');
+  assert.equal((await fetch(url,{headers})).status,404);
+  assert.equal((await fetch(url,{method:'PUT',headers,body:'x'})).status,404);
+  await pause(false);
+  assert.equal((await begin()).artifactId,receipt.artifactId);
+  assert.equal((await fetch(url,{method:'PUT',headers,body:'x'})).status,200);
+  await pause(true);
+  assert.equal((await fetch(url+'/download',{headers})).status,404);
+  await pause(false);
+  assert.equal((await h.post('/work/account/revoke',{grantId})).status,200);
+  assert.equal((await fetch(url+'/download',{headers})).status,404);
+}));
+
+// Keep a real gateway, encrypted phone and relay on both sides of a failing network hop.
+async function relayProxy(t,ctx,intercept) {
+  const server=http.createServer((req,res)=>{
+    if(intercept(req,res))return;
+    const upstream=http.request(ctx.url+req.url,{method:req.method,headers:req.headers},reply=>{
+      res.writeHead(reply.statusCode,reply.headers);
+      reply.pipe(res);
+    });
+    upstream.on('error',()=>res.destroy());
+    req.pipe(upstream);
+  });
+  await new Promise(r=>server.listen(0,'127.0.0.1',r));
+  t.after(()=>server.close());
+  const h=await harness(t,{...ctx,url:'http://127.0.0.1:'+server.address().port});
+  const {phone,token}=await h.enrollFirst(await h.register('http://localhost:1455/callback','Transfer'),'Fixture');
+  await phone.online();
+  return {h,phone,token};
+}
+
+test('a 62 MB pull survives a busy submission and an interrupted poll without filling the relay',async t=>withRelay({zeroRetention:true,pollMs:1800},async ctx=>{
+  let submits=0,polls=0,acks=0;
+  const {h,phone,token}=await relayProxy(t,ctx,(req,res)=>{
+    if(req.url.endsWith('/received'))acks++;
+    if(req.url==='/v1/jobs'&&req.method==='POST'&&++submits===1){
+      req.resume();res.writeHead(429,{'Content-Type':'application/json'});res.end('{"error":"device queue capacity reached"}');return true;
+    }
+    if(req.url.startsWith('/v1/jobs/')&&req.method==='GET'&&++polls===1){res.destroy();return true;}
+  });
+  const totalBytes=62_000_000,chunk=1048576,parts=Math.ceil(totalBytes/chunk);
+  const expected=crypto.createHash('sha256'),fileId='file_'+'f'.repeat(64);
+  const request=h.call(token,'android_file',{operation:'pull',path:'/sdcard/Download/fixture.bin'});
+  for(let i=0;i<parts;i++){
+    const offset=i*chunk,buf=Buffer.alloc(Math.min(chunk,totalBytes-offset),i);
+    expected.update(buf);
+    await phone.serve(call=>{
+      assert.equal(call.name,'android.pull');assert.equal(call.arguments.offset,offset);
+      if(i)assert.equal(call.arguments.fileId,fileId);
+      return {outcome:'succeeded',fileId,offset,bytes:buf.length,nextOffset:offset+buf.length,totalBytes,eof:i===parts-1,
+        sha256:crypto.createHash('sha256').update(buf).digest('hex'),dataBase64:buf.toString('base64')};
+    });
+  }
+  const result=(await request).structuredContent;
+  assert.equal(result.bytes,totalBytes);assert.equal(submits,parts+1);assert.equal(acks,parts);
+  const digest=expected.digest('hex');
+  assert.equal(result.sha256,digest);
+  const dl=await fetch(h.endpoint+'/work/artifacts/'+result.artifactId+'/download',{headers:{Authorization:'Bearer '+result.downloadToken}});
+  assert.equal(dl.status,200);
+  const actual=crypto.createHash('sha256');
+  for await(const block of dl.body)actual.update(block);
+  assert.equal(actual.digest('hex'),digest);
+  const after=await h.call(token,'android_packages',{package:'com.example'},phone,()=>({ok:true}));
+  assert.equal(after.structuredContent.outcome,'succeeded');
+  assert.equal(phone.received.length,parts+1);
+}));
+
+test('a busy relay has one retry budget per transfer and preserves write IDs',async t=>withRelay({zeroRetention:true,pollMs:3500},async ctx=>{
+  let submits=0,allow=3;
+  const {h,phone,token}=await relayProxy(t,ctx,(req,res)=>{
+    if(req.url==='/v1/jobs'&&req.method==='POST'&&++submits!==allow){
+      req.resume();res.writeHead(429,{'Content-Type':'application/json'});res.end('{"error":"device queue capacity reached"}');return true;
+    }
+  });
+  const args={requestId:crypto.randomUUID(),device:'phone',command:'echo fixture'};
+  const first=await h.call(token,'android_shell',args,phone,()=>({outcome:'succeeded',stdout:'fixture'}));
+  assert.equal(first.structuredContent.stdout,'fixture');
+  assert.equal(phone.received[0].arguments.requestId,args.requestId);
+  assert.equal((await h.call(token,'android_shell',args)).structuredContent.timing.replayed,true);
+  assert.equal(submits,3);
+  submits=0;allow=3;
+  const part=Buffer.from('test');
+  const failed=await h.call(token,'android_file',{operation:'pull',path:'/sdcard/Download/fixture.bin'},phone,()=>({
+    outcome:'succeeded',fileId:'file_'+'f'.repeat(64),offset:0,bytes:4,nextOffset:4,totalBytes:8,eof:false,
+    sha256:crypto.createHash('sha256').update(part).digest('hex'),dataBase64:part.toString('base64')
+  }));
+  assert.equal(failed.structuredContent.code,'relay_busy');
+  assert.equal(failed.structuredContent.inputDelivered,false);
+  assert.equal(submits,6,'two successful or initial submissions plus four retries across both chunks');
+  assert.equal(phone.received.length,2);
+  assert.equal(fs.readdirSync(path.join(ctx.dataDir,'artifacts')).some(n=>n.startsWith('backstage-pull-')),false);
+}));
+
+test('a lost write response is recovered by job ID without another POST',async t=>withRelay({zeroRetention:true},async ctx=>{
+  let submits=0,drop=true;
+  const {h,phone,token}=await relayProxy(t,ctx,(req,res)=>{
+    if(req.method==='POST'&&req.url==='/v1/jobs')submits++;
+    assert.ok(!req.url.endsWith('/received'),'write receipts stay available');
+    if(req.method==='GET'&&req.url.startsWith('/v1/jobs/')&&drop){res.destroy();return true;}
+  });
+  const args={device:'phone',command:'echo fixture',requestId:crypto.randomUUID()};
+  const lost=await h.call(token,'android_shell',args,phone,()=>({outcome:'succeeded',stdout:'fixture'}));
+  assert.equal(lost.structuredContent.inputDelivered,null);
+  assert.equal(lost.structuredContent.outcome,'unknown');
+  assert.equal(lost.structuredContent.jobId,phone.received[0].id);
+  drop=false;
+  const retry=await h.call(token,'android_shell',args);
+  assert.equal(retry.structuredContent.stdout,'fixture');
+  assert.equal(phone.received.length,1);assert.equal(submits,1);
+}));
+
+test('account deletion keeps a retry path when the relay cannot confirm disconnection',async t=>withRelay(async ctx=>{
+  let down=true;
+  const {h}=await relayProxy(t,ctx,(req,res)=>{
+    if(req.method==='DELETE'&&req.url==='/v1/connection'&&down){
+      req.resume();res.writeHead(503,{'content-type':'application/json'});res.end('{}');return true;
+    }
+  });
+  const remove=()=>h.post('/work/account/delete',{confirm:'DELETE'});
+  assert.equal((await remove()).status,502);
+  assert.equal((await h.get('/work/account')).status,200);
+  assert.equal(fs.readdirSync(path.join(h.directory,'phones')).filter(n=>n.endsWith('.json')).length,1);
+  down=false;
+  assert.equal((await remove()).status,200);
+  assert.equal((await h.get('/work/account')).status,303);
+  assert.equal(fs.readdirSync(path.join(h.directory,'phones')).length,0);
 }));

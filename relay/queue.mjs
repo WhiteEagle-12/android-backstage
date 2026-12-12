@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {writePrivateJson} from './persist.mjs';
 
@@ -149,7 +150,7 @@ export function createQueue({
   function ack(jobId, deviceId) {
     const job=jobs.get(jobId);
     if(!job || job.deviceId!==deviceId)return false;
-    if(job.state!=='running' && !delivered(job))return job.state==='complete';
+    if(job.state!=='running' && !delivered(job))return job.state==='complete'||job.state==='received';
     const updated={...job,state:'running',acked:true,ackBy:null};persist(updated);Object.assign(job,updated);
     return true;
   }
@@ -169,9 +170,20 @@ export function createQueue({
       results.set(jobId,{resolve,reject,timer,deviceId,expiresAt});
     });
   }
+  // Keep a small receipt after the client opens a disposable result. A lost
+  // device acknowledgement can still be retried without restoring the payload.
+  const digest=outcome=>createHash('sha256').update(JSON.stringify(outcome)).digest('hex');
+  function received(job) {
+    if(job.state==='received')return true;
+    if(job.state!=='complete'||!job.outcome?.envelope)return false;
+    const updated={...job,state:'received',resultDigest:digest(job.outcome),outcome:undefined};
+    persist(updated);Object.assign(job,updated);
+    return true;
+  }
   function complete(jobId,outcome,deviceId) {
     const job=jobs.get(jobId), waiter=results.get(jobId);
     if(!job || (deviceId && job.deviceId!==deviceId))return false;
+    if(job.state==='received')return job.resultDigest===digest(outcome);
     if(job.state==='complete') return JSON.stringify(job.outcome)===JSON.stringify(outcome);
     if(!['running','unknown'].includes(job.state) && !delivered(job))return false;
     finish(job,'complete',outcome);wake(job.deviceId);return true;
@@ -218,7 +230,7 @@ export function createQueue({
     for(const w of results.values()){clearTimeout(w.timer);const e=new Error('relay closed; query job status before retry');e.code='CLOSED';w.reject(e);}results.clear();
     for(const id of [...watchers.keys()]) wakeWatchers(id);
   }
-  return {enqueue,waitForJob,release,ack,waitForResult,waitForChange,complete,cancel,dropDevice,recoverDevice,close,capacity,
+  return {enqueue,waitForJob,release,ack,waitForResult,waitForChange,complete,received,cancel,dropDevice,recoverDevice,close,capacity,
     // A device may hold one open poll per lane; further polls are duplicates.
     setLanes:(id,count)=>{const n=Number.isInteger(count)?Math.min(Math.max(count,1),MAX_LANES):1;lanes.set(id,n);wake(id);return n;},
     lanes:laneLimit,

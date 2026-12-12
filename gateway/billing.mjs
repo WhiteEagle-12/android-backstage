@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
  * Zero-dependency Stripe Billing adapter for Android Backstage.
  * Supports:
  *  - Pro Monthly with 50% lifetime launch promo ($4.50/mo while subscribed)
- *  - Pro Yearly ($84/yr)
+ *  - Pro Yearly with a configured discount ($42/yr)
  *  - Team Monthly ($39/mo)
  *  - Stripe Customer Portal + HMAC-SHA256 webhook verification
  */
@@ -29,7 +29,9 @@ export function createBilling({
   const useCouponYearly = !String(priceProYearlyPromo || '').trim() && Boolean(String(couponPro50 || '').trim());
   const teamPrice = String(priceTeamMonthly || '').trim();
 
-  const configured = () => Boolean(key && (proMonthlyPrice || proYearlyPrice || teamPrice));
+  const monthlyOffer = Boolean(key && whSecret && proMonthlyPrice && (String(priceProMonthlyPromo).trim() || useCouponMonthly));
+  const yearlyOffer = Boolean(key && whSecret && proYearlyPrice && (String(priceProYearlyPromo).trim() || useCouponYearly));
+  const configured = () => Boolean(monthlyOffer || yearlyOffer || (key && whSecret && teamPrice));
   const webhookConfigured = () => Boolean(whSecret);
 
   const priceIdToPlan = (priceId) => {
@@ -92,18 +94,20 @@ export function createBilling({
     webhookConfigured,
     offers: () => ({
       configured: configured(),
-      proMonthlyPromo: Boolean(key && proMonthlyPrice),
-      proYearly: Boolean(key && proYearlyPrice),
-      teamMonthly: Boolean(key && teamPrice),
+      proMonthlyPromo: monthlyOffer,
+      proYearly: yearlyOffer,
+      teamMonthly: Boolean(key && whSecret && teamPrice),
     }),
     async createCheckoutSession({ ownerId, email, customerId, offer = 'pro_monthly_promo', successUrl, cancelUrl }) {
       let priceId = '', targetPlan = 'pro', promo = '', applyCoupon = false;
       if (offer === 'pro_monthly_promo') {
+        if (!monthlyOffer) throw new Error('The launch discount is not configured. Choose another plan or try again later.');
         priceId = proMonthlyPrice;
         targetPlan = 'pro';
         promo = 'launch50_lifetime';
         applyCoupon = useCouponMonthly;
       } else if (offer === 'pro_yearly') {
+        if (!yearlyOffer) throw new Error('The launch discount is not configured. Choose another plan or try again later.');
         priceId = proYearlyPrice;
         targetPlan = 'pro';
         promo = 'launch50_lifetime';
@@ -114,8 +118,8 @@ export function createBilling({
       } else {
         throw new Error('Choose a valid plan option.');
       }
-      if (!key || !priceId) {
-        throw new Error('Online checkout is being finalized. Contact support@android-backstage.com to lock in the 50% off Pro launch offer.');
+      if (!key || !whSecret || !priceId) {
+        throw new Error('Checkout is unavailable for this plan. Try again later.');
       }
       const params = {
         mode: 'subscription',
@@ -137,8 +141,30 @@ export function createBilling({
       if (customerId) params.customer = customerId;
       else if (email) params.customer_email = email;
       const session = await stripePost('/v1/checkout/sessions', params);
-      if (!session?.url) throw new Error('Billing session did not return a checkout URL.');
+      if (!session?.id || !session.url) throw new Error('Checkout is unavailable. Try again later.');
       return { id: session.id, url: session.url };
+    },
+    async previousCheckout({id,offer}, requestedOffer) {
+      const path='/v1/checkout/sessions/'+encodeURIComponent(id);
+      const response=await fetchImpl(apiBase+path,{headers:{authorization:'Bearer '+key},signal:AbortSignal.timeout(10000)});
+      const session=await response.json();
+      if(!response.ok || session.id!==id)throw new Error('Could not check your earlier payment. Try again later.');
+      if(session.status==='expired')return null;
+      if(session.status!=='open')throw new Error('We are waiting for payment confirmation. Check your account again shortly.');
+      if(requestedOffer===offer && session.url)return session.url;
+      const closed=await stripePost(path+'/expire',{});
+      if(closed.id!==id || closed.status!=='expired')throw new Error('Could not close the earlier checkout. Try again later.');
+      return null;
+    },
+    async cancelSubscription({ subscriptionId }) {
+      if (!subscriptionId) return { canceled: false, reason: 'none' };
+      if (!key) throw new Error('Online billing is not enabled on this server yet.');
+      const r = await fetchImpl(`${apiBase}/v1/subscriptions/${encodeURIComponent(subscriptionId)}`, {
+        method: 'DELETE', headers: { authorization: `Bearer ${key}` }, signal: AbortSignal.timeout(15000),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || data.id !== subscriptionId || data.status !== 'canceled') throw new Error('Could not confirm cancellation.');
+      return { canceled: true };
     },
     async createPortalSession({ customerId, returnUrl }) {
       if (!customerId) throw new Error('No active billing account found.');
@@ -153,18 +179,22 @@ export function createBilling({
     handleWebhookEvent(event, owners) {
       const type = event?.type || '';
       const obj = event?.data?.object || {};
-      if (type === 'checkout.session.completed' && obj.mode === 'subscription') {
+      if (['checkout.session.completed','checkout.session.async_payment_succeeded'].includes(type) && obj.mode === 'subscription') {
         const ownerId = obj.metadata?.ownerId || obj.client_reference_id || owners.ownerByStripeCustomer?.(obj.customer);
         if (!ownerId || !owners.exists(ownerId)) return { handled: false, reason: 'unknown_owner' };
+        if(!obj.subscription || !['paid','no_payment_required'].includes(obj.payment_status))return {handled:false,reason:'payment_pending'};
+        const pending=owners.checkoutFor(ownerId);
+        if(pending && pending.id!==obj.id)return {handled:false,reason:'different_checkout'};
         const plan = obj.metadata?.plan === 'team' ? 'team' : 'pro';
         const promoLocked = obj.metadata?.promo === 'launch50_lifetime';
-        owners.applySubscription(ownerId, {
-          plan,
+        const changed=owners.applySubscription(ownerId, {
+          eventId:event.id,checkoutId:obj.id,plan,
           status: 'active',
           customerId: obj.customer || null,
           subscriptionId: obj.subscription || null,
           promoLocked,
         });
+        if(!changed)return {handled:false,reason:'duplicate_or_stale'};
         return { handled: true, ownerId, plan, promoLocked };
       }
       if (type === 'customer.subscription.updated' || type === 'customer.subscription.deleted') {
@@ -173,10 +203,11 @@ export function createBilling({
         const status = type === 'customer.subscription.deleted' ? 'canceled' : String(obj.status || 'active');
         const active = ['active', 'trialing', 'past_due'].includes(status);
         const priceId = obj.items?.data?.[0]?.price?.id || '';
-        const mappedPlan = obj.metadata?.plan === 'team' ? 'team' : (priceIdToPlan(priceId) || 'pro');
-        const promoLocked = active && (obj.metadata?.promo === 'launch50_lifetime' || priceId === String(priceProMonthlyPromo || '').trim() || priceId === String(priceProYearlyPromo || '').trim());
-        owners.applySubscription(ownerId, {
-          plan: active ? mappedPlan : 'free',
+        const mappedPlan = priceIdToPlan(priceId);
+        if(active&&!mappedPlan)throw new Error('Unrecognized subscription price. Check the billing configuration.');
+        const promoLocked = active && (obj.metadata?.promo === 'launch50_lifetime' || Boolean(priceId && [priceProMonthlyPromo, priceProYearlyPromo].includes(priceId)));
+        const changed=owners.applySubscription(ownerId, {
+          eventId:event.id,plan: active ? mappedPlan : 'free',
           status,
           customerId: obj.customer || null,
           subscriptionId: obj.id || null,
@@ -184,12 +215,13 @@ export function createBilling({
           cancelAtPeriodEnd: Boolean(obj.cancel_at_period_end),
           currentPeriodEnd: obj.current_period_end ? obj.current_period_end * 1000 : null,
         });
+        if(!changed)return {handled:false,reason:'duplicate_or_stale'};
         return { handled: true, ownerId, plan: active ? mappedPlan : 'free', status };
       }
       if (type === 'invoice.payment_failed') {
         const ownerId = owners.ownerByStripeCustomer?.(obj.customer);
         if (!ownerId || !owners.exists(ownerId)) return { handled: false, reason: 'unknown_owner' };
-        owners.markBillingStatus?.(ownerId, 'past_due');
+        if(!owners.markBillingStatus(ownerId,'past_due',event.id,obj.subscription||obj.parent?.subscription_details?.subscription))return {handled:false,reason:'duplicate_or_stale'};
         return { handled: true, ownerId, status: 'past_due' };
       }
       return { handled: false, reason: 'ignored_event' };

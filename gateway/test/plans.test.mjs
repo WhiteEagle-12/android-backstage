@@ -50,7 +50,7 @@ test('Free plan enforces 1 Android device, 1 assistant, 1 backstage screen, reco
   assert.equal((await owners.processTrialReminders()).sent, 1);
   assert.equal((await owners.processTrialReminders()).sent, 0);
   assert.match(sent[sent.length - 1].sub, /3 days left/i);
-  assert.match(sent[sent.length - 1].body, /\$4\.50\/mo/);
+  assert.doesNotMatch(sent.at(-1).body, /\$|50%|launch promo/i);
 
   clock += 2 * 86400_000; // <1 day left
   assert.equal((await owners.processTrialReminders()).sent, 1);
@@ -61,7 +61,7 @@ test('Free plan enforces 1 Android device, 1 assistant, 1 backstage screen, reco
   assert.equal(owners.trialOf(ownerId).active, false);
   assert.equal(owners.trialOf(ownerId).expired, true);
   assert.equal((await owners.processTrialReminders()).sent, 1);
-  assert.match(sent[sent.length - 1].sub, /ends today/i);
+  assert.match(sent[sent.length - 1].sub, /trial ended/i);
   assert.equal((await owners.processTrialReminders()).sent, 0);
 
   let sessionSeq = 0;

@@ -8,7 +8,7 @@ export const androidOrigins = ['android:apk-key-hash:' + Buffer.from(androidFing
 export const assetLinks = [{relation:['delegate_permission/common.handle_all_urls','delegate_permission/common.get_login_creds'],target:{namespace:'android_app',package_name:'com.androidbackstage.app',sha256_cert_fingerprints:[androidFingerprint]}}];
 
 export function nativeSignInRoutes(app,{owners,connections,now=Date.now}) {
-  const pending=new Map(), attempts=new Map(), emailAttempts=new Map(), signIns=new Map();
+  const pending=new Map(), attempts=new Map(), emailAttempts=new Map(), signIns=new Map(), mfaChallenges=new Map();
   const evict=(map,max)=>{while(map.size>=max){const k=map.keys().next().value;if(k===undefined)break;map.delete(k);}};
   const hitLimit=(map,key,max,windowMs)=>{
     const t=now();
@@ -22,6 +22,7 @@ export function nativeSignInRoutes(app,{owners,connections,now=Date.now}) {
   app.get('/.well-known/assetlinks.json',(_req,res)=>res.json(assetLinks));
   app.use('/work/native',(req,res,next)=>{
     for(const [k,v] of signIns)if(v.expires<=now())signIns.delete(k);
+    for(const [k,v] of mfaChallenges)if(v.expires<=now())mfaChallenges.delete(k);
     for(const [k,v] of attempts)if(v.until<=now())attempts.delete(k);
     for(const [k,v] of emailAttempts)if(v.until<=now())emailAttempts.delete(k);
     for(const [k,v] of pending)if(v.expires<=now()){pending.delete(k);v.pairing?.cancel().catch(()=>{});}
@@ -68,6 +69,39 @@ export function nativeSignInRoutes(app,{owners,connections,now=Date.now}) {
     return {ticket,code:pairing.code,expiresAt:new Date(row.expires).toISOString()};
   }
   const installationOk=v=>/^[A-Za-z0-9_-]{43}$/.test(v||'');
+  // Password resets and email sign-in consume the email code before the second step.
+  // Continue with a single-use challenge instead of asking the app to resubmit that code.
+  async function finishLogin(req,res,ownerId){
+    const {installation,deviceName,mfaCode}=req.body;
+    if(owners.mfaEnabled?.(ownerId)){
+      if(!mfaCode){
+        evict(mfaChallenges,2000);
+        const mfaTicket=crypto.randomBytes(32).toString('base64url');
+        mfaChallenges.set(mfaTicket,{ownerId,installation,deviceName,expires:now()+300000,attempts:0});
+        return res.status(401).json({error:'mfa_required',mfaRequired:true,mfaTicket,message:'Enter the code from your authenticator app.'});
+      }
+      owners.verifyMfa(ownerId,mfaCode);
+    }
+    res.json(await enrol(ownerId,installation,deviceName));
+  }
+  app.post('/work/native/mfa',async(req,res)=>{
+    const {mfaTicket,installation,mfaCode}=req.body||{};
+    const row=mfaChallenges.get(mfaTicket);
+    if(!row || row.installation!==installation || !owners.mfaEnabled(row.ownerId)){
+      return res.status(410).json({message:'The sign-in request expired. Sign in again.'});
+    }
+    try { owners.verifyMfa(row.ownerId,mfaCode); }
+    catch {
+      if(++row.attempts>=5){
+        mfaChallenges.delete(mfaTicket);
+        return res.status(429).json({message:'Too many incorrect codes. Sign in again.'});
+      }
+      return res.status(401).json({mfaRequired:true,mfaTicket,message:'That code did not work. Try a new code.'});
+    }
+    mfaChallenges.delete(mfaTicket);
+    try { res.json(await enrol(row.ownerId,installation,row.deviceName)); }
+    catch(e){res.status(400).json({message:e.message});}
+  });
   app.post('/work/native/signup/start',async(req,res)=>{
     if(hitLimit(emailAttempts,'signup:'+req.ip,8,600000))return res.status(429).json({message:'Too many attempts. Wait a few minutes.'});
     try{if(!installationOk(req.body?.installation))throw Error('Update Backstage and try again.');res.json(await owners.startSignUp(req.body?.email,req.body?.password));}
@@ -82,11 +116,7 @@ export function nativeSignInRoutes(app,{owners,connections,now=Date.now}) {
     try{
       if(!installationOk(req.body?.installation))throw Error('Update Backstage and try again.');
       const ownerId=await owners.verifyPassword(req.body?.email,req.body?.password);
-      if(owners.mfaEnabled?.(ownerId)){
-        if(!req.body?.mfaCode)return res.status(401).json({error:'mfa_required',mfaRequired:true,message:'Enter the 6-digit code from your authenticator app.'});
-        owners.verifyMfa(ownerId,req.body.mfaCode);
-      }
-      res.json(await enrol(ownerId,req.body.installation,req.body?.deviceName));
+      await finishLogin(req,res,ownerId);
     }
     catch(e){res.status(400).json({message:e.message});}
   });
@@ -99,11 +129,7 @@ export function nativeSignInRoutes(app,{owners,connections,now=Date.now}) {
     try{
       if(!installationOk(req.body?.installation))throw Error('Update Backstage and try again.');
       const ownerId=await owners.verifyPasswordReset(req.body?.email,req.body?.code,req.body?.password);
-      if(owners.mfaEnabled?.(ownerId)){
-        if(!req.body?.mfaCode)return res.status(401).json({error:'mfa_required',mfaRequired:true,message:'Password updated. Enter your 6-digit authenticator code to sign in.'});
-        owners.verifyMfa(ownerId,req.body.mfaCode);
-      }
-      res.json(await enrol(ownerId,req.body.installation,req.body?.deviceName));
+      await finishLogin(req,res,ownerId);
     }
     catch(e){res.status(400).json({message:e.message});}
   });
@@ -116,11 +142,7 @@ export function nativeSignInRoutes(app,{owners,connections,now=Date.now}) {
     try{
       if(!installationOk(req.body?.installation))throw Error('Update Backstage and try again.');
       const ownerId=owners.verifyEmail(req.body?.email,req.body?.code);
-      if(owners.mfaEnabled?.(ownerId)){
-        if(!req.body?.mfaCode)return res.status(401).json({error:'mfa_required',mfaRequired:true,message:'Enter the 6-digit code from your authenticator app.'});
-        owners.verifyMfa(ownerId,req.body.mfaCode);
-      }
-      res.json(await enrol(ownerId,req.body.installation,req.body?.deviceName));
+      await finishLogin(req,res,ownerId);
     }
     catch(e){res.status(400).json({message:e.message});}
   });
@@ -143,6 +165,7 @@ export function nativeSignInRoutes(app,{owners,connections,now=Date.now}) {
   return {
     async purgeOwner(ownerId){
       const cancels=[];
+      for(const [id,row] of mfaChallenges)if(row.ownerId===ownerId)mfaChallenges.delete(id);
       for(const [id,row] of pending){if(row.ownerId===ownerId){pending.delete(id);cancels.push(row.pairing?.cancel?.().catch(()=>{}));}}
       await Promise.all(cancels);
     }

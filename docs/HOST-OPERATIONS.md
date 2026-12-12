@@ -34,7 +34,8 @@ Removing one assistant deletes its grant and leaves the devices and other grants
 
 The gateway holds a device against other grants while a UI tool runs (about two minutes, renewed per call) and for an explicit `android_reserve` of up to 30 minutes; holds are saved in holds.json so a restart keeps them until they expire. An optional `holder` label on any call lets two chats of one assistant hold separately. Relay probes are cached for four seconds. Different devices never block each other. `android_vd_handoff` is the only tool that touches the main display and requires `confirmed:true`.
 
-The gateway decrypts commands and results to relay them; the relay and Cloudflare see only ciphertext. docs/PRIVACY-BOUNDARY.md records that decision and the wording every disclosure must keep.
+The hosted gateway reads commands and results. Cloudflare terminates HTTPS between the assistant and the gateway.
+The relay cannot read encrypted calls to the phone. Alerts travel separately. See [data handling](PRIVACY-BOUNDARY.md).
 
 ## External acceptance
 

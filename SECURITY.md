@@ -15,6 +15,6 @@ Include affected component/version, reproduction steps, and impact. We will ackn
 
 ## Scope & Trust Boundaries
 
-- **Hosted MCP (`/work/mcp`):** The hosted gateway holds vault-sealed device link keys and decrypts commands/results in memory to forward between cloud assistants and your device (zero command/result history retention on disk).
+- **Hosted MCP (`/work/mcp`):** The hosted gateway holds vault-sealed device link keys and decrypts commands and results to forward between cloud assistants and your device. The default hosted configuration keeps command and result history out of persistent storage, but temporary processing and file storage still exist.
 - **Local E2EE Bridge (`mcp-bridge` / self-hosted relay):** End-to-end encrypted (`SPAKE2` + `AES-256-GCM`) strictly between your computer and Android device.
 - **On-device Privacy Fence:** Apps added to **Blocked apps** (and Backstage's own app screens) are enforced inside the device daemon. Enabling optional **Allow command-line access** (`android_shell`) bypasses Blocked apps.

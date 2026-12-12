@@ -15,7 +15,7 @@ export function writePrivateJson(file, data) {
 }
 
 /** Non-blocking atomic JSON write (temp file + rename, 0600) for coalesced background persistence. */
-export async function writePrivateJsonAsync(file, data) {
+export async function writePrivateJsonAsync(file, data, stillCurrent = () => true) {
   const dir = path.dirname(file);
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
@@ -25,7 +25,10 @@ export async function writePrivateJsonAsync(file, data) {
   } finally {
     await handle.close();
   }
-  await fs.promises.rename(tmp, file);
+  // A removal or a new pairing can supersede this write during the async flush.
+  // Keep the final check and rename in one event-loop turn.
+  if(stillCurrent())fs.renameSync(tmp,file);
+  else await fs.promises.unlink(tmp);
 }
 
 // In-process per-file FIFO queue avoids 50 ms filesystem polling when multiple

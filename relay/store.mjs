@@ -207,15 +207,18 @@ export function createStore(dataDir, { log = console, flushMs = 150 } = {}) {
   }
 
   function revokeConnection(deviceId, agentId) {
+    const revoked = [];
     for (const [id, connection] of Object.entries(state.connections)) {
       if (connection.deviceId === deviceId && connection.agentId === agentId) {
         if (connection.keyHash) connectionsByHash.delete(connection.keyHash);
+        revoked.push(id);
         delete state.connections[id];
       }
     }
     const device = state.devices[deviceId];
     if (device) device.agents = (device.agents || []).filter(id => id !== agentId);
     persistSync();
+    return revoked;
   }
 
   function revokeConnectionById(connectionId) {

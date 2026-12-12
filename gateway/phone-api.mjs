@@ -10,7 +10,7 @@ import {assistantIcon} from './assistants.mjs';
  * browser account page can do is available here as JSON, so the app is the
  * management surface and the server stays a backend.
  */
-export function phoneRoutes(app,{connections,auth,owners,base,appReleases,artifacts=null,nativeSignIn=null,now=Date.now}) {
+export function phoneRoutes(app,{connections,auth,owners,base,appReleases,artifacts=null,nativeSignIn=null,endSubscription,now=Date.now}) {
   const nonces=new Map(), sessions=new Map(), attempts=new Map(), adds=new Map();
   const random=()=>crypto.randomBytes(32).toString('base64url');
   const digest=v=>crypto.createHash('sha256').update(v).digest('hex');
@@ -142,6 +142,7 @@ export function phoneRoutes(app,{connections,auth,owners,base,appReleases,artifa
   app.post('/work/phone/account/delete',requireSession,async(req,res)=>{
     if(req.body?.confirm!=='DELETE')return res.status(400).json({error:'invalid_request',message:'Confirmation required.'});
     const ownerId=req.phone.ownerId;
+    if(!await endSubscription(ownerId,res))return;
     auth?.purgeOwner?.(ownerId);
     await nativeSignIn?.purgeOwner?.(ownerId);
     const cancels=[];

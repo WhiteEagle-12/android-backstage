@@ -36,7 +36,11 @@ export function shredFile(filePath, shred = true) {
 export function createArtifacts({directory,zeroRetention=false,r2=null,maxBytes=zeroRetention?128*1024*1024:256*1024*1024,ttlMs=zeroRetention?5*60000:45*60000,quotaBytes=zeroRetention?160*1024*1024:1024*1024*1024,maxGrantBytes=zeroRetention?128*1024*1024:256*1024*1024,now=Date.now}) {
   fs.mkdirSync(directory,{recursive:true,mode:0o700});
   const meta=id=>path.join(directory,id+'.json'),blob=id=>path.join(directory,id+'.bin');
-  const busy=new Set();
+  const busy=new Set(), removeWhenIdle=new Set();
+  function release(id){
+    busy.delete(id);
+    if(removeWhenIdle.delete(id))purge(id);
+  }
   const purge=id=>{
     const row=read(id);
     if(row?.r2Key&&r2?.deleteObject)void r2.deleteObject(row.r2Key).catch(()=>{});
@@ -71,7 +75,7 @@ export function createArtifacts({directory,zeroRetention=false,r2=null,maxBytes=
   }
   function checkGrantQuota(rows,grantId,size) {
     const mine=rows.filter(r=>r.grantId===grantId);
-    if(mine.length>=6)throw new ConnectionError('busy','Six uploads are still stored. Delete one you no longer need with android_artifact_delete, or wait for it to expire.');
+    if(mine.length>=6)throw new ConnectionError('busy','Six uploads are still stored. Use android_artifact with operation delete, or wait for an upload to expire.');
     if(mine.reduce((n,r)=>n+r.size,0)+size>maxGrantBytes)throw new ConnectionError('busy','Upload quota for this connection is full. Delete an earlier upload or wait for it to expire.');
     if(rows.reduce((n,r)=>n+r.size,0)+size>quotaBytes)throw new ConnectionError('busy','Artifact storage is full. Try again later.');
   }
@@ -88,9 +92,9 @@ export function createArtifacts({directory,zeroRetention=false,r2=null,maxBytes=
     return {...publicRow(row),uploadToken:token};
   }
   const publicRow=row=>({artifactId:row.id,name:row.name,size:row.size,sha256:row.sha256,offset:row.offset,complete:row.complete,expiresAt:new Date(row.expiresAt).toISOString()});
-  function authorizedRow(id,{uploadToken,grantId}) {
+  function authorizedRow(id,{uploadToken,grantId,allowed}) {
     const row=read(id);
-    if(!row||row.expiresAt<=now())throw new ConnectionError('unknown_artifact','Unknown or expired artifact. Begin a new upload.');
+    if(!row||row.expiresAt<=now()||removeWhenIdle.has(id)||(allowed&&!allowed(row.grantId)))throw new ConnectionError('unknown_artifact','Unknown or expired artifact. Begin a new upload.');
     let tokenOk=false;
     if(typeof uploadToken==='string'&&typeof row.tokenHash==='string'&&row.tokenHash.length===64){
       const given=crypto.createHash('sha256').update(uploadToken).digest('hex');
@@ -122,11 +126,12 @@ export function createArtifacts({directory,zeroRetention=false,r2=null,maxBytes=
         if(digest!==row.sha256){purge(id);throw new ConnectionError('integrity_mismatch',`Received SHA-256 ${digest} does not match the declared ${row.sha256}. The upload was discarded; begin again.`);}
         row.complete=true;
       }
+      authorizedRow(id,auth);
       save(row);return publicRow(row);
     } catch(e) {
       if(!(e instanceof ConnectionError)){purge(id);throw new ConnectionError('upload_failed','The upload stream failed. Begin a new upload.');}
       throw e;
-    } finally {busy.delete(id);}
+    } finally {release(id);}
   }
   function status(id,auth) {return publicRow(authorizedRow(id,typeof auth==='string'?{grantId:auth}:auth||{}));}
   /** A complete, verified artifact for this grant, with its private path. */
@@ -139,7 +144,7 @@ export function createArtifacts({directory,zeroRetention=false,r2=null,maxBytes=
     const row=ready(id,grantId);
     if(busy.has(id))throw new ConnectionError('busy','This upload is in use. Try again when its current operation finishes.');
     busy.add(id);
-    try{return await action(row);}finally{busy.delete(id);}
+    try{return await action(row);}finally{release(id);}
   }
   function remove(id,grantId) {
     if(!valid(id))throw new ConnectionError('unknown_artifact','Unknown artifact.');
@@ -150,16 +155,16 @@ export function createArtifacts({directory,zeroRetention=false,r2=null,maxBytes=
     purge(id);
     return {artifactId:id,deleted:true};
   }
-  function createFromFile({grantId,name,tempPath,size,sha256,singleUse=zeroRetention,r2Key=null,r2Url=null}) {
+  function createFromFile({grantId,name,tempPath,size,sha256,singleUse=zeroRetention,r2Key=null}) {
     sweep();
     if(!Number.isSafeInteger(size)||size<0||size>maxBytes)throw new ConnectionError('invalid_request',`size must be 0–${maxBytes} bytes.`);
     if(!/^[a-f0-9]{64}$/i.test(sha256||''))throw new ConnectionError('invalid_request','sha256 must be lowercase hex.');
     checkGrantQuota(all(),grantId,size);
     const clean=path.basename(String(name||'file.bin')).replace(/[^A-Za-z0-9._-]/g,'_').slice(0,80)||'file.bin';
-    const row={id:'art_'+crypto.randomBytes(12).toString('hex'),grantId,name:clean,size,sha256:sha256.toLowerCase(),offset:size,complete:true,singleUse:!!singleUse,tokenHash:null,createdAt:now(),expiresAt:now()+ttlMs,...(r2Key&&r2Url?{r2Key,r2Url}:{})};
+    const row={id:'art_'+crypto.randomBytes(12).toString('hex'),grantId,name:clean,size,sha256:sha256.toLowerCase(),offset:size,complete:true,singleUse:!!singleUse,tokenHash:null,createdAt:now(),expiresAt:now()+ttlMs,...(r2Key?{r2Key}:{})};
     const token='artdl_'+crypto.randomBytes(24).toString('base64url');
     row.tokenHash=crypto.createHash('sha256').update(token).digest('hex');
-    if (r2Key && r2Url) {
+    if (r2Key) {
       if (tempPath) shredFile(tempPath, zeroRetention);
     } else {
       try {
@@ -179,26 +184,32 @@ export function createArtifacts({directory,zeroRetention=false,r2=null,maxBytes=
     if(!set.size)return 0;
     let removed=0;
     for(const row of all()){
-      if(set.has(row.grantId)&&!busy.has(row.id)){
-        purge(row.id);removed++;
-      }
+      if(!set.has(row.grantId))continue;
+      if(busy.has(row.id))removeWhenIdle.add(row.id);
+      else {purge(row.id);removed++;}
     }
     return removed;
   }
-  function download(id,auth) {
+  function download(id,auth,{head=false}={}) {
     const row=authorizedRow(id,typeof auth==='string'?{grantId:auth}:auth||{});
     if(!row.complete)throw new ConnectionError('artifact_incomplete',`Artifact ${id} is incomplete.`);
     const singleUse=!!row.singleUse;
-    if(singleUse)shredFile(meta(id),zeroRetention);
+    if(head)return publicRow(row);
+    if(row.r2Key&&!r2)throw new ConnectionError('unknown_artifact','The download is unavailable. Request the file again.');
+    const r2Url=row.r2Key?r2.presignGet(row.r2Key,Math.ceil((row.expiresAt-now())/1000)):null;
+    if(singleUse){
+      shredFile(meta(id),zeroRetention);
+      if(!row.r2Key)busy.add(id); // Do not sweep a slow download as an orphan.
+    }
     const consume=()=>{
       if(row.r2Key&&r2?.deleteObject){
         const t=setTimeout(()=>{void r2.deleteObject(row.r2Key).catch(()=>{});},90_000);
         t.unref?.();
-      } else if(!busy.has(id)){
+      } else if(busy.delete(id)){
         shredFile(blob(id),zeroRetention);
       }
     };
-    return {...publicRow(row),path:blob(id),r2Key:row.r2Key||null,r2Url:row.r2Url||null,singleUse,consume};
+    return {...publicRow(row),path:blob(id),r2Key:row.r2Key||null,r2Url,singleUse,consume};
   }
   const timer=setInterval(sweep,60000);timer.unref();
   return {begin,append,status,ready,use,remove,removeForGrants,createFromFile,download,sweep,close:()=>clearInterval(timer),maxBytes,ttlMs,r2,tempDir:directory,zeroRetention};

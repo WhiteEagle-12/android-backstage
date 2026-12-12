@@ -4,10 +4,10 @@ Android Backstage supports two ways to connect MCP clients (Claude, Cursor, Code
 
 | Mode | Best for | Who sees plaintext? | Setup |
 | --- | --- | --- | --- |
-| **Hosted MCP Gateway** (`/work/mcp`) | Zero-install OAuth from any cloud or desktop client | Phone + hosted gateway (zero call-history retention) | Sign in in Backstage app and approve the agent |
-| **Self-Hosted Relay + Local E2EE Bridge** (`mcp-bridge`) | Privacy-strict setups where our hosted servers are never in the path | **Only your machine and your phone** (SPAKE2 + AES-256-GCM) | Run your own `relay/server.mjs`, pair once with CLI, run one command |
+| **Hosted MCP Gateway** (`/work/mcp`) | Supported cloud and desktop assistants | Phone and hosted gateway, with short-lived receipts | Sign in in Backstage app and approve the agent |
+| **Self-Hosted Relay + Local E2EE Bridge** (`mcp-bridge`) | Local tools that use your own relay | **Only your machine and your phone** (SPAKE2 + AES-256-GCM) | Run your own `relay/server.mjs`, pair once with CLI, run one command |
 
-> **Note:** Our hosted relay at `relay.android-backstage.com` runs with `RELAY_ALLOW_PUBLIC_PAIR=0` (it serves signed-in hosted accounts only). To use the local E2EE CLI bridge, run your own source-available relay (`relay/server.mjs`, `FSL-1.1-ALv2`) with `RELAY_ALLOW_PUBLIC_PAIR=1` (or with your own relay's API key from `RELAY_DATA_DIR/first-api-key.txt`).
+> **Note:** The hosted configuration requires a signed-in account. To use the local E2EE CLI bridge, run your own source-available relay (`relay/server.mjs`, `FSL-1.1-ALv2`) with `RELAY_ALLOW_PUBLIC_PAIR=1` (or with your own relay's API key from `RELAY_DATA_DIR/first-api-key.txt`).
 
 ## Quick Start: Self-Hosted E2EE Local Bridge
 
@@ -37,4 +37,10 @@ Enter the printed link code in the Android Backstage app on your phone (**Use co
 ./scripts/backstage-e2ee-mcp.sh --device phone
 ```
 
-When on the same LAN or Tailnet, the bridge uses the direct encrypted route automatically and falls back to the opaque ciphertext relay whenever away from home.
+The relay is the default encrypted route. The CLI can use a direct LAN or Tailnet
+endpoint when you explicitly pass it, such as
+
+    node cli/backstage.mjs --direct http://<phone-ip>:18422 --device phone call android.devices
+
+The direct endpoint must be enabled in the daemon configuration. The call is
+still encrypted. A direct call does not automatically fall back to the relay.

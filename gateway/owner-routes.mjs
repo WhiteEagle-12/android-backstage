@@ -7,7 +7,7 @@ import {page,escape,scriptJSON} from './pages.mjs';
 import {connectionPage} from './connect-page.mjs';
 import {validDeviceName,ConnectionError} from './connections.mjs';
 
-export function ownerRoutes(app,{owners,connections,base,auth,artifacts=null,nativeSignIn=null,phoneApi=null,billing=null,now=Date.now}) {
+export function ownerRoutes(app,{owners,connections,base,auth,artifacts=null,nativeSignIn=null,phoneApi=null,billing=null,endSubscription,billingBusy=new Set(),now=Date.now}) {
   const origin=new URL(base).origin,pending=new Map();
   const nonce=res=>{const n=crypto.randomBytes(24).toString('base64url');res.set('Content-Security-Policy',`default-src 'none'; script-src 'nonce-${n}' 'self'; style-src 'unsafe-inline'; img-src https://android-backstage.com; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`);return n;};
   const safeReturn=value=>typeof value==='string'&&(/^\/work\/(account|enroll)(\?[A-Za-z0-9_=&%.-]{0,120})?$/.test(value)||/^\/work\/connect\/approve\?request=req_[a-f0-9]{32}$/.test(value)||value.startsWith('/work/authorize?'))?value:'/work/account';
@@ -24,7 +24,7 @@ export function ownerRoutes(app,{owners,connections,base,auth,artifacts=null,nat
   const renderSignIn=(req,res,defaultMode='login')=>{
     const n=nonce(res),target=safeReturn(req.query.return_to),adding=!!owners.owner(req),email=owners.emailAvailable();
     const initialMode=req.query.mode==='signup'||req.query.plan==='pro'||defaultMode==='signup'?'signup':'login';
-    const trialBanner=`<div class="promo-banner" id="trial-banner"${initialMode==='signup'?'':' hidden'}><strong>7 days of Pro free — no card needed</strong><p>Switches to Personal after 7 days. First-month launch promo: lock in 50% off Pro at <strong>$4.50/mo</strong> or <strong>$42/yr</strong> while subscribed.</p></div>`;
+    const trialBanner=`<div class="promo-banner" id="trial-banner"${initialMode==='signup'?'':' hidden'}><strong>7 days of Pro free — no card needed</strong><p>Switches to Personal after 7 days.</p></div>`;
     const body=adding?`<h1>Add a passkey</h1><p>Save another passkey so you can sign in on this device with your fingerprint or screen lock.</p><button id="register">Save a passkey</button><a class="button secondary" href="/work/account">Back to account</a>`
       :`<h1>${initialMode==='signup'?'Create account':'Sign in'}</h1><p id="subtitle">${initialMode==='signup'?'Start your 7-day Pro free trial — no card required.':'Log in to manage your devices, assistants, and plan.'}</p>
 <div class="tabs" id="auth-tabs" role="tablist" aria-label="Account"><button type="button" role="tab" id="tab-login" aria-selected="${initialMode==='login'}">Sign in</button><button type="button" role="tab" id="tab-signup" aria-selected="${initialMode==='signup'}">Create account</button></div>
@@ -260,19 +260,34 @@ document.getElementById('allow').onclick=()=>decide(true);document.getElementByI
   });
   app.post('/work/account/billing/checkout',async(req,res)=>{
     const id=signedIn(req,res);if(!id)return;
-    if(!billing)return res.status(503).json({error:'Online checkout is not enabled on this server yet.'});
+    if(!billing)return res.status(503).json({error:'Online checkout is unavailable.'});
+    if(billingBusy.has(id))return res.status(409).json({error:'A billing change is in progress. Try again shortly.'});
+    billingBusy.add(id);
     try{
       const m=owners.methods(id);
+      const billingState=m.billing||{};
+      if (billingState.status && !['canceled','incomplete_expired'].includes(billingState.status)) {
+        return res.status(409).json({error:'A subscription already exists. Use Manage subscription & invoices.'});
+      }
+      const offer=String(req.body?.offer||'pro_monthly_promo');
+      const pending=owners.checkoutFor(id);
+      if(pending){
+        const url=await billing.previousCheckout(pending,offer);
+        if(url)return res.json({ok:true,url});
+        owners.saveCheckout(id,null);
+      }
       const session=await billing.createCheckoutSession({
         ownerId:id,
         email:m.email,
         customerId:m.billing?.customerId||null,
-        offer:String(req.body?.offer||'pro_monthly_promo'),
+        offer,
         successUrl:`${base}/account?billing=success#billing`,
         cancelUrl:`${base}/account?billing=cancelled#billing`,
       });
+      owners.saveCheckout(id,{id:session.id,offer});
       res.json({ok:true,url:session.url});
     }catch(e){res.status(400).json({error:e.message});}
+    finally{billingBusy.delete(id);}
   });
   app.post('/work/account/billing/portal',async(req,res)=>{
     const id=signedIn(req,res);if(!id)return;
@@ -287,7 +302,7 @@ document.getElementById('allow').onclick=()=>decide(true);document.getElementByI
   app.post('/work/passkeys/verify',async(req,res)=>{try{await owners.verify(req,res,req.body);res.json({ok:true});}catch{res.status(400).json({error:'The passkey could not be verified. Try again with the passkey you saved for Backstage.'});}});
 
   const statusInfo=d=>d.status==='online'?{cls:'ok',pill:'Online',hint:''}
-    :d.status==='offline'?{cls:'warn',pill:'Offline',hint:'Open Android Backstage on it and tap Start'}
+    :d.status==='offline'?{cls:'warn',pill:'Offline',hint:'Open Backstage on the device and check access.'}
     :d.status==='needs_reconnect'?{cls:'bad',pill:'Needs reconnecting',hint:'This device no longer holds this link'}
     :{cls:'warn',pill:'Unknown',hint:''};
 
@@ -297,17 +312,20 @@ document.getElementById('allow').onclick=()=>decide(true);document.getElementByI
     const maxDevices=limits.maxDevices??1,maxAssistants=limits.maxAssistants??1,maxParallel=limits.maxParallelScreens??1;
     const planDetails=`${deviceCount} of ${maxDevices} ${maxDevices===1?'device':'devices'} · ${maxAssistants===1?'1 assistant':`up to ${maxAssistants} assistants`} · ${maxParallel===1?'1 virtual display':`up to ${maxParallel} parallel displays`}`;
     const badgeLabel=trial.active?`Pro trial · ${trial.daysLeft} ${trial.daysLeft===1?'day':'days'} left`:`${limits.name||'Personal'} plan`;
-    const subNote=trial.active
-      ?`Free 7-day Pro trial ends ${fmtDate(trial.endsAt)}. No card on file — switches to Personal automatically unless you subscribe.`
-      :bill.promoLocked
-        ?`50% off launch rate ($4.50/mo) locked in while your subscription stays active.${bill.currentPeriodEnd?` Renews ${fmtDate(bill.currentPeriodEnd)}.`:''}`
-        :bill.status==='past_due'
-          ?'Payment past due — update your payment method in billing to keep Pro active.'
-          :trial.expired
-            ?'Your 7-day Pro trial ended and switched to Personal (free). You can still lock in 50% off Pro Monthly anytime.'
-            :'';
-    const promoBox=(m.basePlan==='free')?`<div class="promo-banner" style="margin:14px 0 0"><div class="promo-head"><span class="promo-price">$4.50<small>/mo</small></span><span class="strike">$9/mo</span><span class="plan-badge">Launch promo · up to 61% off</span></div><p>First month of launch: lock in $4.50/mo (50% off) or $42/yr (61% off) for as long as you stay subscribed.</p><div class="actions"><button type="button" class="checkout-btn" data-offer="pro_monthly_promo">Pro Monthly ($4.50/mo)</button><button type="button" class="secondary checkout-btn" data-offer="pro_yearly">Pro Yearly ($42/yr · 61% off)</button><button type="button" class="secondary checkout-btn" data-offer="team_monthly">Team ($39/mo)</button></div></div>`
-      :(bill.hasCustomer?`<div class="actions" style="margin-top:12px"><button type="button" class="secondary" id="billing-portal">Manage subscription &amp; invoices</button></div>`:'');
+    const offers=billing?.offers?.()||{};
+    const subNote=bill.status==='past_due'?'Payment is overdue. Update your payment method.'
+      :bill.cancelAtPeriodEnd?(bill.currentPeriodEnd?`Your subscription ends on ${fmtDate(bill.currentPeriodEnd)}.`:'Your subscription ends after this billing period.')
+      :trial.active?`Your trial ends on ${fmtDate(trial.endsAt)}. ${Object.values(offers).some(Boolean) ? "You will switch to Personal unless you subscribe." : "You will switch to Personal for free."}`
+      :bill.promoLocked?'Your launch discount applies while you stay subscribed.'
+      :trial.expired?'Your trial ended. You now have the free Personal plan.':'';
+    const buttons=[];
+    if(m.basePlan==='free' && (!bill.status||['canceled','incomplete_expired'].includes(bill.status))){
+      if(offers.proMonthlyPromo)buttons.push('<button type="button" class="checkout-btn" data-offer="pro_monthly_promo">Pro · $4.50/month</button>');
+      if(offers.proYearly)buttons.push('<button type="button" class="secondary checkout-btn" data-offer="pro_yearly">Pro · $42/year</button>');
+      if(offers.teamMonthly)buttons.push('<button type="button" class="secondary checkout-btn" data-offer="team_monthly">Team · $39/month</button>');
+    }
+    if(bill.hasCustomer)buttons.push('<button type="button" class="secondary" id="billing-portal">Manage subscription &amp; invoices</button>');
+    const promoBox=buttons.length?`<div class="actions" style="margin-top:12px">${buttons.join('')}</div>`:'';
     return `<section id="billing"><div class="card"><div class="plan-bar" style="margin:0;padding:0;background:transparent;border:0"><span class="plan-badge">${escape(badgeLabel)}</span><p class="plan-stats">${escape(planDetails)}</p></div>${subNote?`<p class="meta" style="margin:10px 0 0">${escape(subNote)}</p>`:''}${promoBox}</div></section>`;
   };
 
@@ -404,15 +422,15 @@ document.getElementById('billing-portal')?.addEventListener('click',async ev=>{
     }).join('');
 
     const headerRight=`<a class="top-link" href="https://android-backstage.com/support/">Support</a><button id="logout" class="top-btn" type="button">Sign out</button>`;
-    const body=`<h1>Account</h1><p>Manage your plan, linked Android devices, connected assistants, and security.</p>
+    const body=`<h1>Account</h1><p>Manage your devices and who can use them.</p>
 ${billingSection(accountMethods,limits,devices.length)}
 <h2>Devices</h2>${deviceCards?`<div class="grid">${deviceCards}</div>`:'<div class="card"><p class="meta" style="margin:0">No device is connected yet.</p></div>'}${devices.length?`<form id="add" class="inline"><label>Name for the next device<input type="text" name="name" maxlength="32" placeholder="tablet" autocomplete="off"></label><button type="submit" class="secondary">Add a device</button></form>`:`<form id="add" class="inline"><button type="submit">Connect your phone</button></form>`}<p><small>Adding, renaming or removing a device does not disturb the others. Reconnect a device after reinstalling or resetting Android Backstage on it.</small></p>
 <h2>Assistants</h2>${grantCards||'<div class="card"><p class="meta" style="margin:0">No assistant is connected yet. Connect one from your assistant using the Backstage MCP URL.</p></div>'}
 <p><small>Removing one assistant leaves your devices and other assistants untouched. Pausing access inside the phone app stops every assistant on that phone.</small></p>
 <h2>Signing in &amp; security</h2>${methodsSection(accountMethods)}
 <h2>Danger zone</h2>
-<div class="card"><div class="card-head"><div><strong>Delete account</strong><p class="meta" style="margin:4px 0 0">Permanently remove your email, passkeys, MFA, device links, and all assistant access from this server.</p></div></div><div class="actions"><button type="button" class="danger" id="delete-account">Delete account</button></div></div>
-<p class="foot-note">The Backstage server holds the link for each device and relays every command in memory with zero retention for call history. The relay component and Cloudflare cannot read encrypted phone envelopes. <a href="https://android-backstage.com/privacy/">Privacy</a> · <a href="https://android-backstage.com/terms/">Terms</a></p>
+<div class="card"><div class="card-head"><div><strong>Delete account</strong><p class="meta" style="margin:4px 0 0">This removes your account and disconnects every assistant. If you have a subscription, it ends immediately.</p></div></div><div class="actions"><button type="button" class="danger" id="delete-account">Delete account</button></div></div>
+<p class="foot-note">The hosted gateway holds device links and can read commands, results and files. It keeps temporary receipts for retries. <a href="https://android-backstage.com/privacy/">Privacy</a> · <a href="https://android-backstage.com/terms/">Terms</a></p>
 <div id="status" class="toast" role="status" aria-live="polite"></div>`;
 
     res.type('html').send(page('Account',body,`
@@ -425,7 +443,7 @@ function showStatus(msg,isError=false){
   if(msg)statusTimer=setTimeout(()=>{status.textContent='';delete status.dataset.tone;},6000);
 }
 const bState=new URLSearchParams(window.location.search).get('billing');
-if(bState==='success')showStatus('Subscription active — thank you for supporting Android Backstage!');
+if(bState==='success')showStatus('Check your plan above. If it has not changed, refresh after payment confirmation.');
 else if(bState==='cancelled')showStatus('Checkout cancelled — your current plan is unchanged.');
 async function post(route,body){const r=await fetch(route,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'Could not finish. Sign in and try again.');return data;}
 ${methodsScript}
@@ -459,7 +477,7 @@ document.querySelectorAll('.card[data-grant]').forEach(card=>{const id=card.data
  });
  card.querySelector('.revoke').onclick=async ev=>{if(!confirm('Remove access for this assistant?'))return;ev.target.disabled=true;try{await post('/work/account/revoke',{grantId:id});card.remove();showStatus('Assistant removed.');}catch(e){showStatus(e.message,true);ev.target.disabled=false;}};});
 document.getElementById('logout').onclick=async()=>{await fetch('/work/account/sign-out',{method:'POST'});window.location.assign('/work/sign-in');};
-document.getElementById('delete-account').onclick=async()=>{if(prompt('Type DELETE to permanently delete your Android Backstage account, all device links, and all assistant access.')!=='DELETE')return;try{await post('/work/account/delete',{confirm:'DELETE'});window.location.assign('/work/sign-in');}catch(e){showStatus(e.message,true);}};`,n,{wide:true,headerRight}));
+document.getElementById('delete-account').onclick=async()=>{if(prompt('This ends any subscription immediately. Type DELETE to remove your account and disconnect all assistants.')!=='DELETE')return;try{await post('/work/account/delete',{confirm:'DELETE'});window.location.assign('/work/sign-in');}catch(e){showStatus(e.message,true);}};`,n,{wide:true,headerRight}));
   });
   app.post('/work/account/revoke',(req,res)=>{const id=signedIn(req,res);if(!id)return;try{connections.revokeOwned(id,req.body.grantId);auth?.revokeGrants?.([req.body.grantId]);artifacts?.removeForGrants?.([req.body.grantId]);res.json({ok:true});}catch(e){problem(res,e,404);}});
   app.post('/work/account/pause',(req,res)=>{const id=signedIn(req,res);if(!id)return;try{const paused=connections.setPaused(id,String(req.body?.grantId||''),req.body?.paused===true);res.json({ok:true,paused});}catch(e){problem(res,e,404);}});
@@ -473,6 +491,7 @@ document.getElementById('delete-account').onclick=async()=>{if(prompt('Type DELE
   app.post('/work/account/delete',async(req,res)=>{
     const id=signedIn(req,res);if(!id)return;
     if(req.body?.confirm!=='DELETE')return res.status(400).json({error:'Confirmation required.'});
+    if(!await endSubscription(id,res))return;
     auth?.purgeOwner?.(id);
     await nativeSignIn?.purgeOwner?.(id);
     const cancels=[];

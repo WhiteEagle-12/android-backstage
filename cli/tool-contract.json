@@ -10119,7 +10119,7 @@
   },
   {
     "name": "android.personal",
-    "description": "Shortcuts: recent_photos, contacts, alarm, timer, inbox.",
+    "description": "Use recent_photos, contacts, alarm, timer or inbox. In the inbox, itemId removes one item. clear:true removes all items.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -10219,7 +10219,48 @@
                 "operation": {
                   "const": "inbox"
                 }
-              }
+              },
+              "oneOf": [
+                {
+                  "properties": {
+                    "clear": {
+                      "const": false
+                    }
+                  },
+                  "not": {
+                    "required": [
+                      "itemId"
+                    ]
+                  }
+                },
+                {
+                  "required": [
+                    "itemId",
+                    "requestId"
+                  ],
+                  "not": {
+                    "required": [
+                      "clear"
+                    ]
+                  }
+                },
+                {
+                  "properties": {
+                    "clear": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "clear",
+                    "requestId"
+                  ],
+                  "not": {
+                    "required": [
+                      "itemId"
+                    ]
+                  }
+                }
+              ]
             }
           ]
         }

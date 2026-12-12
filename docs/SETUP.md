@@ -8,21 +8,20 @@ computer with ADB.
 
 The relay is one Node process with no dependencies. Run it anywhere that has
 a public HTTPS URL (any small VPS, Fly.io, Render, Railway, a home server
-behind a reverse proxy). It stores its registry, job ledger and file uploads on a persistent filesystem.
+behind a reverse proxy). It stores the registry on disk. The default server keeps jobs in memory and holds transfer files temporarily.
 
 ```bash
-# plain node (>= 20)
-RELAY_DATA_DIR=/var/lib/backstage node relay/server.mjs
+# plain node (>= 22)
+HOST=127.0.0.1 RELAY_ALLOW_PUBLIC_PAIR=0 RELAY_DATA_DIR=/var/lib/backstage node relay/server.mjs
 
 # or docker
 docker build -t backstage-relay relay/
-docker run -d --name backstage-relay -p 18421:18421 -v backstage-data:/data backstage-relay
+docker run -d --name backstage-relay -e RELAY_ALLOW_PUBLIC_PAIR=0 -p 127.0.0.1:18421:18421 -v backstage-data:/data backstage-relay
 ```
 
-On the first start it creates one account and prints its API key once
-(also saved to `RELAY_DATA_DIR/first-api-key.txt`). Keep it: that key is what
-your agents use. Put HTTPS in front (Caddy, nginx, your host's TLS) and note
-the public URL, e.g. `https://backstage.example.com`.
+On first start, the relay writes the initial account key to `RELAY_DATA_DIR/first-api-key.txt`.
+The log shows the path. Protect that file. Keep it out of backups.
+Use an HTTPS proxy for the phone and CLI. Configure the public relay address.
 
 Environment variables: see `relay/README.md`.
 
@@ -49,10 +48,8 @@ Environment variables: see `relay/README.md`.
    through it and come out with a shared link key the relay does not have. From
    then on every command and result is encrypted end to end
    (`docs/SECURITY.md`). The CLI saves the link into `config/backstage.json`.
-4. Tap **Start**. The app connects to the phone's own ADB over TLS, starts the
-   Backstage daemon as the `shell` user, and shows *daemon: ok, relay:
-   connected*. The daemon keeps running with the screen off and the phone
-   locked; the app only supervises it.
+4. Tap **Start**. Check that the phone connects to the relay.
+   Backstage blocks most actions while locked unless you enable **Work while screen is off**.
 
 After a reboot: Wireless debugging is off again on most phones. The app posts a
 notification; open the app, enable Wireless debugging and tap Start.
@@ -87,12 +84,10 @@ encrypts every call before the relay sees it. A Cloud Agent that receives this
 repo reads `AGENTS.md` and is ready to work on the phone. Desktop Cursor uses
 the same file.
 
-### LAN only (no relay)
+### Direct connections
 
-On the same Wi-Fi the CLI can talk to the daemon's `:18422` directly with the
-same encrypted envelopes: `node cli/backstage.mjs --direct http://<phone-ip>:18422 shell id`.
-The link is still created with `backstage pair` through a relay once; after
-that the relay is optional on the LAN.
+The helper listens on loopback by default. A direct connection requires a paired device and `allowLanDirect` in the daemon configuration.
+Use a trusted network. See [the local bridge guide](E2EE-BRIDGE.md) for the explicit endpoint option.
 
 ### Cellular use and restart limits
 
@@ -106,7 +101,7 @@ on each supported device and across its network transitions.
 On an unrooted phone, a reboot or loss of all shell processes requires another
 privileged bootstrap: Wireless debugging on Wi-Fi, or an authorized USB host.
 A rooted-device startup service could remove this bootstrap dependency; root
-startup is not implemented in this alpha. An accessibility-only companion is
+startup is not implemented in this version. An accessibility-only companion is
 another possible mode but cannot provide the present shell privileges and
 trusted headless-display feature set. Tailscale does not change these Android
 privilege boundaries.

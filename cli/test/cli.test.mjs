@@ -309,6 +309,15 @@ test("cli health, pair, devices, call, install, mcp", async () => {
       const called = await nextMcp(15_000);
       assert.equal(called.result.isError, false);
       assert.equal(called.result.structuredContent.stdout, "uid=2000(shell)");
+      const events=listedTools.result.tools.find(tool=>tool.name==="android.events");
+      assert.deepEqual(events.inputSchema.properties.operation.enum,["list","rules","set_rules"]);
+      const posted=await httpJson(url+"/v1/device/events",{method:"POST",headers:{authorization:"Bearer "+device.deviceToken},body:{type:"share_received",payload:{text:"private fixture"}}});
+      assert.equal(posted.status,200);
+      mcp.stdin.write(JSON.stringify({jsonrpc:"2.0",id:4,method:"tools/call",params:{name:"android.events",arguments:{operation:"list"}}})+"\n");
+      const feed=(await nextMcp()).result.structuredContent;
+      assert.equal(feed.events.length,1);
+      assert.equal(feed.events[0].type,"share_received");
+      assert.deepEqual(feed.events[0].payload,{});
       mcp.kill("SIGTERM");
     } finally {
       ac.abort();

@@ -344,13 +344,20 @@ async function submitCall(cfg, tool, args, options = {}) {
     error.code=submitted.status===429?'relay_busy':'submission_rejected';
     throw error;
   }
-  return {name, tool, callId, relayTimeout, status:submitted.status, body:submitted.body};
+  const pull=tool==='android.pull'||(tool==='android.file'&&args?.operation==='pull');
+  return {name, tool, callId, relayTimeout, status:submitted.status, body:submitted.body, pull};
 }
 
-async function finishCall(cfg, {name, tool, callId, relayTimeout, status, body}) {
+async function finishCall(cfg, {name, tool, callId, relayTimeout, status, body, pull}) {
   try {
     if (status === 202) ({status, body} = await awaitJob(cfg, tool, callId, relayTimeout));
-    return await openResult(cfg, name, callId, status, body);
+    const result=await openResult(cfg, name, callId, status, body);
+    // Only completed file reads can discard the duplicate ciphertext. Older
+    // relays or a lost acknowledgement leave it to expire in the normal way.
+    if(pull&&result?.outcome==='succeeded'){
+      await api(cfg, `/v1/jobs/${callId}/received`, {method:'POST',timeoutMs:1500}).catch(()=>{});
+    }
+    return result;
   } catch (err) {
     if(err.inputDelivered===false)throw err;
     err.jobId=callId;
@@ -426,7 +433,7 @@ async function directThenRelay(cfg, tool, args, options, sealed) {
     delivered = delivered || e.delivered === true;
     options.onRoute?.("relay", `direct failed: ${e.code || e.message}`);
   }
-  for (;;) {
+  try {
     const pending = await withConfigLock(cfg.filePath, async () => {
       options.authorize?.();
       const current = loadFileConfig(cfg.filePath, cfg);
@@ -434,16 +441,13 @@ async function directThenRelay(cfg, tool, args, options, sealed) {
       cfg.agentId = current.agentId || cfg.agentId;
       return submitCall(cfg, tool, args, {...options, callId, deadline});
     }, { diskLock: !(cfg.inProcessLockOnly || options.inProcessLockOnly) });
-    try {
-      return await finishCall(cfg, pending);
-    } catch (e) {
-      // The direct copy may still be running; its journal entry answers once it finishes.
-      if (delivered && /outcome is unknown/i.test(String(e.message)) && Date.now() + 3000 < deadline) {
-        await new Promise((r) => setTimeout(r, 2000));
-        continue;
-      }
-      throw e;
+    return await finishCall(cfg, pending);
+  } catch (e) {
+    // A refused fallback says nothing about a direct call whose reply was lost.
+    if(delivered && e.inputDelivered===false){
+      throw Object.assign(new Error('Direct result unknown. Check the phone before repeating the action.'),{jobId:callId,inputDelivered:null});
     }
+    throw e;
   }
 }
 
@@ -1002,6 +1006,17 @@ async function cmdMcp(cfg) {
     deviceName,
     callTool: async (name, args) => {
       args = normalizeArguments(name, args);
+      if(name==="android.events" && args?.operation==="list"){
+        const query=new URLSearchParams({device:linkFor(cfg,deviceName).deviceId});
+        if(args.since!=null)query.set("since",String(args.since));
+        if(args.limit!=null)query.set("limit",String(args.limit));
+        const response=await api(cfg,"/v1/events?"+query);
+        if(response.status!==200)throw new Error("Could not read alerts. Check your relay connection.");
+        return response.body;
+      }
+      if(name==="android.events" && ["webhook_set","webhook_clear"].includes(args?.operation)){
+        throw new Error("Use a hosted connection to manage webhooks for one phone.");
+      }
       if ((name === "android.file" && args?.operation === "push" || name === "android.push") && args?.local && args?.remote) {
         const uploaded = await encryptAndUpload({ ...cfg, device: deviceName }, args.local);
         return encryptedCall(cfg, "android.file", {

@@ -20,13 +20,14 @@ function needsAutoRequestId(name, args) {
   if (short === "file") return op === "push" || op === "fetch";
   if (short === "artifact") return op === "begin" || op === "delete";
   if (short === "notification") return ["open", "action", "reply", "dismiss"].includes(op);
-  if (short === "personal") return op === "alarm" || op === "timer";
+  if (short === "personal") return op === "alarm" || op === "timer" || (op === "inbox" && (args.clear === true || args.itemId !== undefined));
   if (short === "events") return ["watch", "set_rules", "webhook_set", "webhook_clear"].includes(op);
   if (short === "record") return op === "start" || op === "stop";
   if (short === "clipboard") return args?.text !== undefined;
   if (short === "device") {
     if (op === "media") return true;
     if (op === "clipboard") return args?.text !== undefined;
+    if (op === "brightness") return args?.value !== undefined;
     if (op === "control" || op === "audio") return args?.action && args.action !== "status";
   }
   return false;
@@ -68,7 +69,20 @@ export async function handleMcpMessage(msg, { deviceName, callTool }) {
   if (method && String(method).startsWith("notifications/")) return null;
   if (method === "initialize") return mcpResult(id, initializeResult(params, deviceName));
   if (method === "ping") return mcpResult(id, {});
-  if (method === "tools/list") return mcpResult(id, { tools: mcpTools({developer:process.env.BACKSTAGE_DEVELOPER_TOOLS === "1"}) });
+  if (method === "tools/list") {
+    const tools=mcpTools({developer:process.env.BACKSTAGE_DEVELOPER_TOOLS==="1"});
+    // A local account key can control several devices. Its webhook affects the
+    // whole account and cannot be offered by a single-device stdio session.
+    const events=tools.find(tool=>tool.name==="android.events");
+    if(events){
+      events.description="List alerts or manage phone triggers with rules and set_rules.";
+      events.inputSchema=structuredClone(events.inputSchema);
+      const fields=events.inputSchema.properties;
+      fields.operation.enum=["list","rules","set_rules"];
+      delete fields.url;delete fields.secret;
+    }
+    return mcpResult(id,{tools});
+  }
   if (method === "prompts/list") {
     return mcpResult(id, {
       prompts: [

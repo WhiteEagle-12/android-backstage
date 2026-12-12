@@ -5,11 +5,8 @@ import {createHash} from 'node:crypto';
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,canonical(value[k])])):value;
 /** Record a write before dispatch, including uploads. An interrupted write is never replayed. */
 export const RECEIPT_RETENTION_MS=86400000,MAX_RECEIPTS=16384;
-/**
- * Completed receipts replay for 24 hours. Past maxReceipts the oldest completed receipts are evicted first, so a write
- * never fails for quota; receipts whose outcome is unknown (running, interrupted, or result.outcome==='unknown') are
- * never evicted. The directory is listed once per process and tracked in memory afterwards.
- */
+// The disk journal protects unresolved writes. The temporary journal protects
+// them for its retention window. Neither discards a currently running action.
 export function createRequestJournal({directory,now=Date.now,reconcile,memoryOnly=false,maxReceipts=memoryOnly?2048:MAX_RECEIPTS,retentionMs=memoryOnly?300000:RECEIPT_RETENTION_MS}={}){
  const running=new Map();
  const index=new Map(); // receipt key -> {time,protect}; insertion order is oldest first
@@ -28,20 +25,21 @@ export function createRequestJournal({directory,now=Date.now,reconcile,memoryOnl
  const makeRoom=()=>{
   const cutoff=now()-retentionMs;
   for(const [key,entry] of index){
-   if(entry.protect&&!memoryOnly)continue;
-   if(entry.protect&&memoryOnly&&entry.time>=cutoff&&index.size<maxReceipts)continue;
+   if(running.has(key)||entry.protect&&!memoryOnly)continue;
+   if(entry.protect&&memoryOnly&&entry.time>=cutoff)continue;
    if(entry.time>=cutoff&&index.size<maxReceipts)break;
    if(memoryOnly){memory.delete(key);}
    else{try{fs.unlinkSync(path.join(directory,key+'.json'));}catch(e){if(e.code!=='ENOENT')continue;}}
    index.delete(key);
   }
  };
+ if(memoryOnly)setInterval(makeRoom,Math.min(60000,retentionMs)).unref();
  const hash=value=>createHash('sha256').update(value).digest('hex');
  const readRow=key=>{
   if(memoryOnly){
    const row=memory.get(key);
    const meta=index.get(key);
-   if(row&&meta&&!meta.protect&&now()-meta.time>retentionMs){memory.delete(key);index.delete(key);return undefined;}
+   if(row&&meta&&now()-meta.time>retentionMs&&!running.has(key)){memory.delete(key);index.delete(key);return undefined;}
    return row;
   }
   try{return JSON.parse(fs.readFileSync(path.join(directory,key+'.json'),'utf8'));}catch(e){if(e.code==='ENOENT')return undefined;throw e;}
@@ -66,9 +64,9 @@ export function createRequestJournal({directory,now=Date.now,reconcile,memoryOnl
   }
   if(!memoryOnly)fs.mkdirSync(directory,{recursive:true,mode:0o700});
   load();makeRoom();
-  if(index.size>=maxReceipts)return {outcome:'failed',code:'receipt_limit',inputDelivered:false,error:`The receipt store holds ${index.size} writes with an unknown outcome, which are never discarded. Read the device state, then retry later; completed receipts are evicted automatically.`};
+  if(index.size>=maxReceipts)return {outcome:'failed',code:'receipt_limit',inputDelivered:false,error:`Backstage is still waiting for earlier results. Check the phone before you try again.`};
   const row={fingerprint,startedAt:now()};write(key,row);
-  const promise=(async()=>{try{const result=await Promise.resolve().then(action);write(key,{...row,result});return result;}catch(e){const definite=['busy','invalid_request','relay_busy','submission_rejected','device_offline','device_paused','device_not_authorized','device_required','unknown_device','ambiguous_device','device_link_revoked','artifact_incomplete','transfer_prepare_failed','unknown_artifact','integrity_mismatch','access_revoked','assistant_paused','invalid_argument'].includes(e.code);const result={outcome:definite?'failed':'unknown',code:definite?e.code:'input_outcome_unknown',inputDelivered:definite?false:null,requestId:args.requestId,error:definite?e.message:e.code==='tool_failed'&&e.message?`The phone reported: ${e.message.replace(/\.?$/,'.')} Check the current device state before a new write.`:'The write has no final receipt. Check the current device state before a new write.',...(e.jobId?{jobId:e.jobId}:{})};write(key,{...row,result});return result;}finally{running.delete(key);}})();
+  const promise=(async()=>{try{const result=await Promise.resolve().then(action);write(key,{...row,result});return result;}catch(e){const definite=['plan_limit','busy','invalid_request','relay_busy','submission_rejected','device_offline','device_paused','device_not_authorized','device_required','unknown_device','ambiguous_device','device_link_revoked','artifact_incomplete','transfer_prepare_failed','unknown_artifact','integrity_mismatch','access_revoked','assistant_paused','invalid_argument'].includes(e.code);const result={outcome:definite?'failed':'unknown',code:definite?e.code:'input_outcome_unknown',inputDelivered:definite?false:null,requestId:args.requestId,error:definite?e.message:e.code==='tool_failed'&&e.message?`The phone reported: ${e.message.replace(/\.?$/,'.')} Check the current device state before a new write.`:'The write has no final receipt. Check the current device state before a new write.',...(e.jobId?{jobId:e.jobId}:{})};write(key,{...row,result});return result;}finally{running.delete(key);}})();
   running.set(key,{fingerprint,promise});return promise;
  };
 }

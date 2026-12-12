@@ -17,7 +17,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
-import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createR2Store } from "../../relay/r2.mjs";
 
@@ -77,7 +76,7 @@ const keyFile = opts.key || process.env.BACKUP_KEY_FILE || "/etc/android-backsta
 if (cmd === "backup") {
   const nodeName = (opts.node || os.hostname()).replace(/[^a-zA-Z0-9_-]/g, "");
   const existing = opts.srcs.filter((p) => fs.existsSync(p));
-  if (!existing.length) throw new Error("No existing --src paths to back up");
+  if (!existing.length || existing.length!==opts.srcs.length) throw new Error("Every backup source must exist.");
 
   const endpoint = (process.env.BACKUP_R2_ENDPOINT || "").trim();
   const bucket = (process.env.BACKUP_R2_BUCKET || "").trim();
@@ -90,44 +89,37 @@ if (cmd === "backup") {
   const key = loadKey(keyFile);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const objectKey = `${nodeName}/${stamp}.tar.gz.enc`;
-  const tmpTar = path.join(os.tmpdir(), `bs-backup-${process.pid}-${Date.now()}.tar.gz`);
-
+  // Never leave a plaintext archive in the temporary directory.
+  const plain = execFileSync("tar", [
+    "-czf", "-",
+    ...["artifacts","uploads","files","jobs","*.requests","*.tmp","calls.jsonl","approval.json",
+        "first-api-key.txt","webhooks.json","dashboard-activity.json","vault.key","backup.key"]
+      .map(pattern=>"--exclude="+pattern),
+    "--", ...existing,
+  ], {stdio:"pipe",maxBuffer:64*1024*1024});
+  const enc = encryptBuffer(plain, key, `backstage-backup-v1:${nodeName}`);
+  const r2 = createR2Store({ endpoint, bucket, accessKeyId, secretAccessKey, region: "auto", prefix: "" });
   try {
-    execFileSync("tar", [
-      "-czf", tmpTar,
-      "--ignore-failed-read",
-      "--exclude=*/artifacts",
-      "--exclude=*/uploads",
-      "--exclude=*.requests",
-      ...existing,
-    ], { stdio: "pipe" });
-    const plain = fs.readFileSync(tmpTar);
-    const enc = encryptBuffer(plain, key, `backstage-backup-v1:${nodeName}`);
-    const r2 = createR2Store({ endpoint, bucket, accessKeyId, secretAccessKey, region: "auto", prefix: "" });
-    try {
-      await r2.putBuffer(objectKey, enc, "application/octet-stream");
-      await r2.putBuffer(`${nodeName}/latest.json`, Buffer.from(JSON.stringify({
-        node: nodeName,
-        key: objectKey,
-        bytes: enc.length,
-        sha256: crypto.createHash("sha256").update(enc).digest("hex"),
-        createdAt: new Date().toISOString(),
-        sources: existing,
-      }, null, 2) + "\n"), "application/json");
-    } finally {
-      r2.close();
-    }
-    console.log(JSON.stringify({ ok: true, node: nodeName, bucket, key: objectKey, bytes: enc.length }));
+    await r2.putBuffer(objectKey, enc, "application/octet-stream");
+    await r2.putBuffer(`${nodeName}/latest.json`, Buffer.from(JSON.stringify({
+      node: nodeName,
+      key: objectKey,
+      bytes: enc.length,
+      sha256: crypto.createHash("sha256").update(enc).digest("hex"),
+      createdAt: new Date().toISOString(),
+      sources: existing,
+    }, null, 2) + "\n"), "application/json");
   } finally {
-    fs.rmSync(tmpTar, { force: true });
+    r2.close();
   }
+  console.log(JSON.stringify({ ok: true, node: nodeName, bucket, key: objectKey, bytes: enc.length }));
 } else if (cmd === "decrypt") {
   if (!opts.inFile || !opts.outFile || !opts.node) {
     throw new Error("Usage: decrypt --node vm1|vm2 --in <file.enc> --out <file.tar.gz>");
   }
   const key = loadKey(keyFile);
   const plain = decryptBuffer(fs.readFileSync(opts.inFile), key, opts.aad || `backstage-backup-v1:${opts.node}`);
-  fs.writeFileSync(opts.outFile, plain, { mode: 0o600 });
+  fs.writeFileSync(opts.outFile, plain, { mode: 0o600, flag: "wx" });
   console.log(JSON.stringify({ ok: true, out: opts.outFile, bytes: plain.length }));
 } else {
   console.error("Usage: backup-state-to-r2.mjs <backup|decrypt> ...");

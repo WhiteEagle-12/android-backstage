@@ -1,6 +1,7 @@
 import express from 'express';
 import {createHash, randomBytes, timingSafeEqual} from 'node:crypto';
 import fs from 'node:fs';
+import {pipeline} from 'node:stream';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -82,7 +83,7 @@ export function callTiming(timing,started){
   if(Number.isFinite(out.relayRoundTripMs)&&Number.isFinite(out.deviceTotalMs))out.networkMs=Math.max(0,out.relayRoundTripMs-out.deviceTotalMs);
   return out;
 }
-export const SERVER_INSTRUCTIONS=PHONE_INSTRUCTIONS.replace(/\bandroid\./g,'android_')+'\nSafety: Always call android_confirm before irreversible actions (sending messages, posting, paying, or deleting).\nPrivacy: Hosted MCP decrypts commands/results in gateway RAM to relay between this client and your phone (zero call-history retention); use the local E2EE bridge for zero-knowledge setups.\nUploads: android_artifact begin -> android_install / android_file push -> android_artifact delete.';
+export const SERVER_INSTRUCTIONS=PHONE_INSTRUCTIONS.replace(/\bandroid\./g,'android_')+'\nSafety: Always call android_confirm before irreversible actions (sending messages, posting, paying, or deleting).\nPrivacy: The hosted gateway can read commands, results and files. It keeps temporary receipts for retries. Use a local bridge for encryption between your computer and phone.\nUploads: android_artifact begin -> android_install / android_file push -> android_artifact delete.';
 
 /** Accept legacy pre-consolidation tool names seamlessly without advertising them in tools/list. */
 export function normalizeToolCall(name, rawArgs = {}) {
@@ -170,7 +171,7 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
       dailyUsage.set(ownerId,row);
     }
     if(row.count>=limits.dailyActions){
-      throw new ConnectionError('plan_limit',`Daily action limit reached for the ${limits.name} plan (${limits.dailyActions}/day). Wait until tomorrow or upgrade to Pro.`);
+      throw new ConnectionError('plan_limit',`Daily action limit reached for the ${limits.name} plan (${limits.dailyActions}/day). Try again tomorrow.`);
     }
     row.count++;
   };
@@ -186,36 +187,38 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
   const trustProxy = process.env.BACKSTAGE_TRUST_PROXY || 'loopback';
   app.set('trust proxy', trustProxy.includes(',') ? trustProxy.split(',').map(s=>s.trim()).filter(Boolean) : trustProxy);
   const auth = createAuth({base,stateFile,approvalFile,connections,owners,artifacts,metadataReader,allowTestRedirect,now});
+  const allowed=grantId=>!connections||(connections.active(grantId)&&!connections.isPaused?.(grantId));
+  const fileAuth=req=>{
+    const bearer=/^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization||'')?.[1]||null;
+    return {uploadToken:bearer,grantId:auth.grantForToken(bearer),allowed};
+  };
   // Artifact bytes stream straight to disk; they must not meet the JSON body parser.
   app.put('/work/artifacts/:id',async(req,res)=>{
     if(!artifacts)return res.status(404).json({error:'artifacts_unavailable'});
-    const bearer=/^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization||'')?.[1]||null;
-    const grantId=bearer?auth.grantForToken(bearer):null;
     const offset=req.headers['x-upload-offset']==null?0:Number(req.headers['x-upload-offset']);
     if(!Number.isSafeInteger(offset)||offset<0)return res.status(400).json({error:'invalid_request',message:'X-Upload-Offset must be a byte offset.'});
-    try {res.json(await artifacts.append(req.params.id,{uploadToken:bearer,grantId},offset,req));}
+    try {res.json(await artifacts.append(req.params.id,fileAuth(req),offset,req));}
     catch(e){if(e instanceof ConnectionError)res.status({unknown_artifact:404,offset_mismatch:409,busy:409,integrity_mismatch:422}[e.code]||400).json({error:e.code,message:e.message,...(e.offset!=null?{offset:e.offset}:{})});else res.status(500).json({error:'upload_failed'});}
   });
   app.get('/work/artifacts/:id',(req,res)=>{
     if(!artifacts)return res.status(404).json({error:'artifacts_unavailable'});
-    const bearer=/^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization||'')?.[1]||null;
-    try {res.json(artifacts.status(req.params.id,{uploadToken:bearer,grantId:auth.grantForToken(bearer)}));}
+    try {res.json(artifacts.status(req.params.id,fileAuth(req)));}
     catch(e){res.status(e.code==='unknown_artifact'?404:400).json({error:e.code||'invalid_request',message:e.message});}
   });
   app.get('/work/artifacts/:id/download',(req,res)=>{
     if(!artifacts)return res.status(404).json({error:'artifacts_unavailable'});
-    const bearer=/^Bearer ([A-Za-z0-9_-]+)$/.exec(req.headers.authorization||'')?.[1]||null;
     try {
-      const file=artifacts.download(req.params.id,{uploadToken:bearer,grantId:auth.grantForToken(bearer)});
+      const file=artifacts.download(req.params.id,fileAuth(req),{head:req.method==='HEAD'});
+      if(req.method==='HEAD')return res.set({'Content-Length':String(file.size),'X-Content-Sha256':file.sha256,'Cache-Control':'no-store'}).end();
       if(file.r2Url){
         res.set({'X-Content-Sha256':file.sha256,'Cache-Control':'no-store'});
         if(file.singleUse&&file.consume)try{file.consume();}catch{}
         return res.redirect(302,file.r2Url);
       }
       res.set({'Content-Type':'application/octet-stream','Content-Disposition':`attachment; filename="${file.name}"`,'Content-Length':String(file.size),'X-Content-Sha256':file.sha256,'Cache-Control':'no-store'});
-      const stream=fs.createReadStream(file.path);
-      if(file.singleUse&&file.consume)stream.once('close',()=>{try{file.consume();}catch{}});
-      stream.pipe(res);
+      pipeline(fs.createReadStream(file.path),res,()=>{
+        if(file.singleUse)try{file.consume();}catch{ /* The sweeper removes abandoned transfers. */ }
+      });
     } catch(e){res.status(e.code==='unknown_artifact'?404:400).json({error:e.code||'invalid_request',message:e.message});}
   });
   if(billing&&owners){
@@ -229,8 +232,43 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
   app.use(express.json({limit:'128kb'})); app.use(express.urlencoded({extended:false,limit:'8kb'}));
   auth.routes(app);
   const nativeSignIn = (connections&&owners) ? nativeSignInRoutes(app,{connections,owners,now}) : null;
-  const phoneApi = (connections&&owners) ? phoneRoutes(app,{connections,auth,owners,now,base,artifacts,nativeSignIn,appReleases:createAppReleases()}) : null;
-  if(owners)ownerRoutes(app,{base,connections,owners,auth,artifacts,nativeSignIn,phoneApi,billing,now});
+  // Every deletion route must confirm cancellation before discarding the billing record.
+  const billingBusy=new Set();
+  async function endSubscription(ownerId,res) {
+    if(billingBusy.has(ownerId)){
+      res.status(409).json({error:'A billing change is in progress. Try again shortly.'});
+      return false;
+    }
+    billingBusy.add(ownerId);
+    res.once('finish',()=>billingBusy.delete(ownerId));
+    res.once('close',()=>billingBusy.delete(ownerId));
+    const pending=owners.checkoutFor(ownerId);
+    if(pending){
+      try {
+        await billing.previousCheckout(pending,null);
+        owners.saveCheckout(ownerId,null);
+      } catch {
+        res.status(502).json({error:'Your account remains open. Check your payment status and retry deletion. If it fails again, contact support.'});
+        return false;
+      }
+    }
+    const bill=owners.subscriptionFor(ownerId);
+    if(!bill)return true;
+    if(bill.subscriptionId && billing?.cancelSubscription){
+      try {
+        const result=await billing.cancelSubscription({subscriptionId:bill.subscriptionId});
+        if(result.canceled){
+          owners.applySubscription(ownerId,{plan:'free',status:'canceled',subscriptionId:bill.subscriptionId});
+          return true;
+        }
+      } catch { /* Keep the account and billing controls available for a retry. */ }
+    }
+    const message='We could not confirm cancellation. Your account remains open. Check your subscription or contact support.';
+    res.status(502).json({error:message,message});
+    return false;
+  }
+  const phoneApi = (connections&&owners) ? phoneRoutes(app,{connections,auth,owners,now,base,artifacts,nativeSignIn,endSubscription,appReleases:createAppReleases()}) : null;
+  if(owners)ownerRoutes(app,{base,connections,owners,auth,artifacts,nativeSignIn,phoneApi,billing,endSubscription,billingBusy,now});
 
   // Loopback-only internal admin routes (blocked by gateway/front.mjs externally; requires x-backstage-internal-key).
   if (owners && internalToken) {
@@ -289,6 +327,7 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
     app.post('/work/internal/admin/owner/:ref/delete', requireInternalAdmin, async (req, res) => {
       const ownerId = resolveOwnerId(req.params.ref);
       if (!ownerId) return res.status(404).json({ error: 'owner_not_found' });
+      if(!await endSubscription(ownerId,res))return;
       auth?.purgeOwner?.(ownerId);
       await nativeSignIn?.purgeOwner?.(ownerId);
       await phoneApi?.purgeOwner?.(ownerId);
@@ -310,23 +349,26 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
     const engine=name.replace('android_','android.');
     const {device:ref,...rest}=args;
     if(!connections)return callTool(engine,rest,grantId,{});
-    if(connections.isPaused?.(grantId))throw new ConnectionError('assistant_paused','The owner paused this assistant in Backstage. Ask them to resume it.');
     if(engine==='android.devices'&&rest.detail!=='debug')return {outcome:'succeeded',devices:(await connections.status(grantId)).map(({id,name,status,online,needsReconnect,model,lastSeen,lastError})=>({id,name,status,online,needsReconnect,model:model||null,...(lastSeen?{lastSeen}:{}),...(lastError?{lastError}:{})}))};
     const planInfo=ownerLimits(grantId);
     if(planInfo){
       const {ownerId,limits}=planInfo;
-      if(engine!=='android.job_status')consumeDailyAction(ownerId,limits);
+      const cleanup=engine==='android.task'&&['finish','record_stop'].includes(rest.operation)
+        ||engine==='android.artifact'&&rest.operation==='delete'
+        ||engine==='android.device'&&rest.operation==='audio'&&rest.action==='stop'
+        ||engine==='android.events'&&(rest.operation==='webhook_clear'||rest.operation==='set_rules'&&rest.enabled===false);
+      if(engine!=='android.job_status'&&!cleanup)consumeDailyAction(ownerId,limits);
       if(engine==='android.task'&&rest.operation==='begin'&&!rest.join&&rest.mode!=='foreground'){
         const activeCount=connections.activeSessionsForOwner?.(ownerId)||0;
         if(activeCount>=limits.maxParallelScreens){
           const noun=limits.maxParallelScreens===1?'1 active backstage screen':`${limits.maxParallelScreens} active backstage screens`;
-          throw new ConnectionError('plan_limit',`Your ${limits.name} plan includes ${noun} at a time. Finish the active screen first, or upgrade to Pro for parallel backstage screens.`);
+          throw new ConnectionError('plan_limit',`Your ${limits.name} plan includes ${noun} at a time. Finish an active task before you start another.`);
         }
       }
       if(engine==='android.task'&&rest.operation==='record_start'&&!limits.screenRecording){
         throw new ConnectionError('plan_limit','Screen recording is included with Pro and Team plans.');
       }
-      if(engine==='android.events'&&['webhook_set','set_rules'].includes(rest.operation)&&!limits.webhooks){
+      if(engine==='android.events'&&!cleanup&&['webhook_set','set_rules'].includes(rest.operation)&&!limits.webhooks){
         throw new ConnectionError('plan_limit','Background triggers and webhooks are included with Pro and Team plans.');
       }
       if(engine==='android.artifact'&&rest.operation==='begin'&&rest.size>limits.maxFileBytes){
@@ -365,10 +407,11 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
       if(rest.operation==='webhook_clear')connections.setWebhookOwner?.(device.id,null);
       return {outcome:'succeeded',...data,device:{id:device.id,name:device.name}};
     }
-    const send=async(tool,input)=>({...await (callTool?callTool(tool,input,grantId,{device}):connections.call(tool,input,grantId,{device})),device:{id:device.id,name:device.name}});
+    const busyRetries={left:4};
+    const send=async(tool,input)=>({...await (callTool?callTool(tool,input,grantId,{device}):connections.call(tool,input,grantId,{device,busyRetries})),device:{id:device.id,name:device.name}});
     // Single-call large file pull: automatically assemble multi-chunk files (>1 MiB or download:true) into a verified download URL.
     if(engine==='android.file'&&rest.operation==='pull'&&rest.offset==null&&artifacts){
-      const first=await send('android.pull',{path:rest.path,offset:0,length:rest.length||1048576});
+      const first=await send('android.pull',{path:rest.path,offset:0,length:rest.length||1048576,...(rest.fileId?{fileId:rest.fileId}:{})});
       if(first.outcome!=='succeeded'||(first.eof&&!rest.download))return first;
       const tmpDir=artifacts.tempDir||os.tmpdir();
       const tmp=path.join(tmpDir,`backstage-pull-${randomBytes(12).toString('hex')}.bin`);
@@ -377,36 +420,41 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
       let offset=0;
       const maxPullBytes=planInfo?Math.min(artifacts.maxBytes||128*1024*1024,planInfo.limits.maxFileBytes):(artifacts.maxBytes||128*1024*1024);
       const fileId=first.fileId,totalBytes=first.totalBytes;
-      let saved;
+      let saved,r2Key=null;
       try {
         let row=first;
         for(;;){
           if(row.outcome!=='succeeded')throw new ConnectionError('pull_failed',row.error||'File pull failed mid-transfer.');
-          if(fileId&&row.fileId&&row.fileId!==fileId)throw new ConnectionError('file_changed','The file changed during transfer. Retry pull.');
+          if(!/^file_[a-f0-9]{64}$/.test(fileId)||fileId!==row.fileId||!Number.isSafeInteger(totalBytes)||row.totalBytes!==totalBytes)throw new ConnectionError('file_changed','The file changed during transfer. Retry pull.');
           const buf=Buffer.from(typeof row.dataBase64==='string'?row.dataBase64:'','base64');
-          if(row.sha256&&createHash('sha256').update(buf).digest('hex')!==row.sha256)throw new ConnectionError('integrity_mismatch','Pulled chunk failed SHA-256 check.');
-          if(offset+buf.length>maxPullBytes){
+          if(row.offset!==offset||row.bytes!==buf.length||row.nextOffset!==offset+buf.length||row.nextOffset>totalBytes||
+             row.eof!==(row.nextOffset===totalBytes)||(!row.eof&&!buf.length)||createHash('sha256').update(buf).digest('hex')!==row.sha256)throw new ConnectionError('integrity_mismatch','Pulled chunk failed SHA-256 check.');
+          if(totalBytes>maxPullBytes){
             if(planInfo&&maxPullBytes===planInfo.limits.maxFileBytes&&planInfo.limits.maxFileBytes<(artifacts.maxBytes||128*1024*1024)){
               throw new ConnectionError('plan_limit',`Files over ${Math.round(planInfo.limits.maxFileBytes/(1024*1024))} MB require a Pro or Team plan.`);
             }
             throw new ConnectionError('invalid_request',`File exceeds maximum transfer size (${maxPullBytes} bytes).`);
           }
-          if(buf.length){fs.writeSync(fd,buf,0,buf.length,offset);hash.update(buf);offset+=buf.length;}
-          if(row.eof||!buf.length)break;
+          let written=0;
+          while(written<buf.length)written+=fs.writeSync(fd,buf,written,buf.length-written,offset+written);
+          hash.update(buf);offset=row.nextOffset;
+          if(row.eof)break;
           row=await send('android.pull',{path:rest.path,offset,length:1048576,...(fileId?{fileId}:{})});
         }
         fs.fsyncSync(fd);
         fs.closeSync(fd);fd=-1;
         const sha256=hash.digest('hex');
-        let r2Key=null,r2Url=null;
         if(artifacts.r2&&offset>0){
           try {
             const uploaded=await artifacts.r2.uploadFile(tmp,{ttlSec:Math.round((artifacts.ttlMs||300_000)/1000),contentType:'application/octet-stream'});
-            r2Key=uploaded.key;r2Url=uploaded.url;
+            r2Key=uploaded.key;
           } catch {}
         }
-        saved=artifacts.createFromFile({grantId,name:path.basename(rest.path),tempPath:tmp,size:offset,sha256,r2Key,r2Url});
+        if(!allowed(grantId))throw new ConnectionError('access_revoked','This assistant no longer has access.');
+        connections.resolve(grantId,device.id);
+        saved=artifacts.createFromFile({grantId,name:path.basename(rest.path),tempPath:tmp,size:offset,sha256,r2Key});
       } catch(e){
+        if(r2Key)void artifacts.r2.deleteObject(r2Key).catch(()=>{});
         if(fd>=0){try{fs.closeSync(fd);}catch{}}
         shredFile(tmp,zeroRetention||artifacts.zeroRetention);
         throw e;
@@ -419,19 +467,16 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
       if(!link)throw new ConnectionError('device_link_revoked','Reconnect this device in Backstage.');
       let uploaded;
       try {uploaded=await encryptAndUpload({relayUrl:link.relayUrl,apiKey:link.apiKey,transportRelayUrl:connections.transportFor?.(link)||undefined},artifact.path);}
-      catch(e){audit({time:new Date().toISOString(),tool:name,phase:'prepare_upload',error:String(e.message||e.name).replace(/https?:\/\/\S+/g,'[address]').slice(0,200)});throw new ConnectionError('transfer_prepare_failed','The file could not be prepared for transfer. No command was sent to the phone. Try the transfer again.');}
+      catch(e){audit({time:new Date().toISOString(),tool:name,phase:'prepare_upload',error:'transfer_prepare_failed'});throw new ConnectionError('transfer_prepare_failed','The file could not be prepared for transfer. No command was sent to the phone. Try the transfer again.');}
       if(uploaded.sha256!==artifact.sha256)throw new ConnectionError('integrity_mismatch','The transferred file does not match the verified artifact.');
       const source={url:uploaded.url,fileKey:uploaded.fileKey,sha256:uploaded.sha256};
       const deliver=(src,requestId)=>engine==='android.file'?send('android.fetch',{...src,remote:rest.remote,requestId}):send('android.install',{source:src,requestId});
       const direct=directFilesUrl&&connections.directUrl?await connections.directUrl(device,link):null;
       if(direct&&overTailnet(direct)){
         const nearby={...source,url:directFilesUrl.replace(/\/$/,'')+new URL(uploaded.url).pathname};
-        try {const result=await deliver(nearby,rest.requestId);audit({time:new Date().toISOString(),tool:name,phase:'transfer',route:'direct'});return result;}
-        catch(e){
-          if(!(e instanceof ConnectionError)||e.code!=='tool_failed'||!/curl: \(\d+\)|download/i.test(e.message))throw e;
-          audit({time:new Date().toISOString(),tool:name,phase:'transfer',route:'relay_after_direct',error:String(e.message).slice(0,160)});
-          return deliver(source,rest.requestId.slice(0,120)+'-relay');
-        }
+        const result=await deliver(nearby,rest.requestId);
+        audit({time:new Date().toISOString(),tool:name,phase:'transfer',route:'direct'});
+        return result;
       }
       return deliver(source,rest.requestId);
       });
@@ -471,6 +516,8 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
         }
       }
       if (!validate(args)) return timed(invalidArguments(name,args,validate.errors,schema),true);
+      // Deny access before looking up receipts, which can include images and upload links.
+      if(connections?.isPaused?.(req.backstageGrant))return timed({outcome:'failed',code:'assistant_paused',inputDelivered:false,error:'The owner paused this assistant in Backstage.'},true);
       const start = Date.now();
       let dispatched = false;
       try {
@@ -497,7 +544,11 @@ export function createWorkApp({base,stateFile,approvalFile,connections,owners,ar
       else if(!res.writableEnded)res.end(JSON.stringify({jsonrpc:'2.0',id:Array.isArray(req.body)?null:req.body?.id??null,error:{code:-32603,message:'mcp_request_failed'}}));
     }
   });
-  app.use((err,req,res,next)=>{if(!res.headersSent)res.status(err.status===413?413:400).json({error:'invalid_request'});});
+  app.use((err,req,res,next)=>{
+    if(res.headersSent)return next(err);
+    if(err.code==='disconnect_failed')return res.status(502).json({error:err.message,message:err.message});
+    res.status(err.status===413?413:400).json({error:'invalid_request'});
+  });
   return app;
 }
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
@@ -507,6 +558,12 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   const cloudMode = process.env.BACKSTAGE_CLOUD_MODE === '1';
   const zeroRetention = process.env.BACKSTAGE_ZERO_RETENTION !== '0';
   const vault = loadVaultFromEnv();
+  if(cloudMode && (!process.env.BACKSTAGE_RELAY_INTERNAL_URL || !(process.env.RELAY_INTERNAL_TOKEN||process.env.RELAY_ADMIN_TOKEN))){
+    throw new Error('Cloud mode requires authenticated internal relay access for pairing.');
+  }
+  if(cloudMode && (!vault || !zeroRetention || process.env.RELAY_ZERO_RETENTION==='0' || process.env.BACKSTAGE_AUDIT_LOG==='1')){
+    throw new Error('Cloud mode requires a vault key, temporary receipts and disabled call logging.');
+  }
   const directRoutes = (cloudMode || process.env.BACKSTAGE_DIRECT_ROUTES === '0') ? null : createDirectRoutes({log:line=>console.log(line)});
   const connections = createConnections({directory:path.join(dir,'connections'),relayUrl:process.env.BACKSTAGE_RELAY_URL,
     relayInternalUrl:process.env.BACKSTAGE_RELAY_INTERNAL_URL||null,relayInternalToken:process.env.RELAY_INTERNAL_TOKEN||process.env.RELAY_ADMIN_TOKEN||null,directRoutes,vault,log:line=>console.log(line)});
@@ -518,6 +575,10 @@ if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === imp
   const base=process.env.BACKSTAGE_WORK_BASE || 'https://relay.android-backstage.com/work';
   const owners=createOwners({stateFile:path.join(dir,'owners.json'),origin:new URL(base).origin,androidOrigins,mailer:createMailer(),vault,accountUrl:base+'/account#billing'});
   const billing=createBilling();
+  if(cloudMode){
+    const {proMonthlyPromo,proYearly,teamMonthly}=billing.offers();
+    console.log('Available checkout options', {proMonthlyPromo,proYearly,teamMonthly});
+  }
   const auditEnabled = process.env.BACKSTAGE_AUDIT_LOG === '1';
   const app = createWorkApp({connections,owners,artifacts,billing,base,zeroRetention,directFilesUrl:process.env.BACKSTAGE_DIRECT_FILES_URL||null,stateFile:path.join(dir,'oauth.json'),approvalFile:path.join(dir,'approval.json'),
     audit:auditEnabled ? (row=>fs.appendFileSync(path.join(dir,'calls.jsonl'),JSON.stringify(row)+'\n',{mode:0o600})) : (()=>{})});

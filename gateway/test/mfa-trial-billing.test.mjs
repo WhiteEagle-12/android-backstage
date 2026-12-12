@@ -135,6 +135,31 @@ test('TOTP MFA enforces 2-step web & native login, blocks replay, seals secrets 
   assert.equal(nativeWithMfa.status, 200);
   assert.equal(nativeWithMfa.body.code, 'ABCD-EFGHJK');
 
+  // The Android app sends only the challenge and second factor after a one-time email code.
+  const newPassword=crypto.randomUUID();
+  for (const route of ['email','password/reset']) {
+    const user = {email:'mfa@example.com',installation:inst};
+    assert.equal((await post('/work/native/'+route+'/start',user)).status,200);
+    const code = /\b(\d{6})\b/.exec(sent.at(-1).body)[1];
+    const first = await post('/work/native/'+route+'/verify',{...user,code,password:newPassword});
+    assert.equal(first.status,401);
+    assert.ok(first.body.mfaTicket);
+    const next={installation:inst,mfaTicket:first.body.mfaTicket};
+    assert.equal((await post('/work/native/mfa',{...next,installation:'z'.repeat(43)})).status,410);
+    assert.equal((await post('/work/native/mfa',{...next,mfaCode:'invalid'})).status,401);
+    clock+=30000;
+    const final={...next,mfaCode:totpNow(setup.body.secret,clock)};
+    assert.equal((await post('/work/native/mfa',final)).status,200);
+    assert.equal((await post('/work/native/mfa',final)).status,410);
+  }
+
+  // A password reset must also revoke the previous browser session.
+  assert.equal((await post('/work/account/mfa/disable', {code:confirmed.body.recoveryCodes[0]})).status,401);
+  const fresh=await post('/work/login',{email:'mfa@example.com',password:newPassword});
+  assert.equal(fresh.body.mfaRequired,true);
+  clock+=30000;
+  assert.equal((await post('/work/login/mfa',{code:totpNow(setup.body.secret,clock)})).status,200);
+
   // 5. Recovery code also satisfies Step 2 MFA and can disable MFA
   const recCode = confirmed.body.recoveryCodes[0];
   const disabled = await post('/work/account/mfa/disable', { code: recCode });
@@ -224,10 +249,10 @@ test('Stripe billing creates $4.50/mo promo checkout, verifies webhook HMAC, loc
 
   // Valid checkout.session.completed activates Pro and locks $4.50/mo promo
   const okPayload = JSON.stringify({
-    type: 'checkout.session.completed',
+    id:'evt_fixture_checkout',type: 'checkout.session.completed',
     data: {
       object: {
-        mode: 'subscription',
+        mode: 'subscription', payment_status:'paid',
         customer: 'cus_123',
         subscription: 'sub_123',
         client_reference_id: ownerId,
@@ -244,6 +269,15 @@ test('Stripe billing creates $4.50/mo promo checkout, verifies webhook HMAC, loc
   assert.equal(owners.planOf(ownerId), 'pro');
   assert.equal(owners.methods(ownerId).basePlan, 'pro');
   assert.equal(owners.methods(ownerId).billing.promoLocked, true);
+
+  const duplicate=await fetch(base+'/work/billing/webhook',{method:'POST',headers:{'content-type':'application/json','stripe-signature':signStripe(okPayload)},body:okPayload});
+  assert.equal((await duplicate.json()).handled,false);
+  const wrongPrice=JSON.stringify({id:'evt_unknown',type:'customer.subscription.updated',data:{object:{
+    id:'sub_123',customer:'cus_123',status:'active',metadata:{ownerId,plan:'team'},items:{data:[{price:{id:'unknown'}}]}
+  }}});
+  const rejected=await fetch(base+'/work/billing/webhook',{method:'POST',headers:{'content-type':'application/json','stripe-signature':signStripe(wrongPrice)},body:wrongPrice});
+  assert.equal(rejected.status,400);
+  assert.equal(owners.methods(ownerId).basePlan,'pro');
 
   // Advancing past 7 days sends ZERO trial reminders once subscribed!
   clock += 8 * 86400_000;
@@ -263,4 +297,64 @@ test('Stripe billing creates $4.50/mo promo checkout, verifies webhook HMAC, loc
   assert.equal(delRes.status, 200);
   assert.equal(owners.planOf(ownerId), 'free');
   assert.equal(owners.methods(ownerId).billing.promoLocked, false);
+  const replay=await fetch(base+'/work/billing/webhook',{method:'POST',headers:{'content-type':'application/json','stripe-signature':signStripe(okPayload)},body:okPayload});
+  assert.equal(replay.status,200);
+  assert.equal(owners.planOf(ownerId),'free');
+});
+
+test('paid account deletion waits for confirmed cancellation and preserves access on failure', async t => {
+  const {createServer}=await import('node:http');
+  const {createConnections}=await import('../connections.mjs');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'bs-paid-account-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  async function listen(app){
+    const server=await new Promise(resolve=>{const s=app.listen(0,'127.0.0.1',()=>resolve(s));});
+    t.after(()=>server.close());
+    return 'http://127.0.0.1:'+server.address().port;
+  }
+  let cancellationStatus=503, attempts=0, checkouts=0, checkoutStatus="open";
+  const apiBase=await listen(createServer((req,res)=>{
+    if(req.url==='/v1/checkout/sessions' && req.method==='POST'){
+      checkouts++;
+      return res.end(JSON.stringify({id:'cs_fixture',url:'https://checkout.stripe.com/c/pay/cs_fixture'}));
+    }
+    if(req.url==='/v1/checkout/sessions/cs_fixture')return res.end(JSON.stringify({id:'cs_fixture',url:'https://checkout.stripe.com/c/pay/cs_fixture',status:checkoutStatus}));
+    if(req.method!=='DELETE'||req.url!=='/v1/subscriptions/sub_fixture')return res.writeHead(404).end();
+    attempts++;
+    res.writeHead(cancellationStatus,{'content-type':'application/json'});
+    res.end(JSON.stringify(cancellationStatus===200?{id:'sub_fixture',status:'canceled'}:{}));
+  }));
+  const origin='http://127.0.0.1', email='billing@example.com', jar=cookieJar();
+  const webhookSecret=crypto.randomUUID();
+  const billing=createBilling({apiBase,webhookSecret,secretKey:crypto.randomUUID(),priceProMonthly:'full_price',priceProMonthlyPromo:'',couponPro50:'',priceTeamMonthly:'team_fixture'});
+  let code;
+  const mailer={configured:()=>true,send:async(_to,_subject,body)=>{code=/\b\d{6}\b/.exec(body)[0];}};
+  const owners=createOwners({origin,stateFile:path.join(dir,'owners.json'),mailer});
+  const connections=createConnections({directory:path.join(dir,'connections'),relayUrl:origin});
+  const url=await listen(createWorkApp({base:origin+'/work',owners,connections,billing,stateFile:path.join(dir,'oauth.json')}));
+  async function post(route,body,headers={}){
+    const r=await fetch(url+'/work/'+route,{method:'POST',headers:{'content-type':'application/json',origin,cookie:jar.header(),...headers},body:JSON.stringify(body)});
+    jar.capture(r);
+    return r.status;
+  }
+  assert.equal(await post('signup/start',{email,password:crypto.randomUUID()}),200);
+  assert.equal(await post('signup/verify',{email,code}),200);
+  assert.equal(await post('account/billing/checkout',{offer:'pro_monthly_promo'}),400);
+  const account=()=>fetch(url+'/work/account',{headers:{cookie:jar.header()},redirect:'manual'});
+  assert.ok(!(await (await account()).text()).includes('data-offer="pro_monthly_promo"'));
+  for(let i=0;i<2;i++)assert.equal(await post('account/billing/checkout',{offer:'team_monthly'}),200);
+  assert.equal(checkouts,1);
+  checkoutStatus='complete';
+  assert.equal(await post('account/delete',{confirm:'DELETE'}),502);
+  assert.equal((await account()).status,200);
+  const event={type:'checkout.session.completed',data:{object:{id:'cs_fixture',mode:'subscription',payment_status:'paid',subscription:'sub_fixture',customer:'cus_fixture',client_reference_id:owners.ownerByEmail(email)}}};
+  const ts=Math.floor(Date.now()/1000),sig=crypto.createHmac('sha256',webhookSecret).update(ts+'.'+JSON.stringify(event)).digest('hex');
+  assert.equal(await post('billing/webhook',event,{'stripe-signature':`t=${ts},v1=${sig}`}),200);
+  assert.equal(await post('account/billing/checkout',{}),409);
+  assert.equal(await post('account/delete',{confirm:'DELETE'}),502);
+  assert.equal((await account()).status,200);
+  cancellationStatus=200;
+  assert.equal(await post('account/delete',{confirm:'DELETE'}),200);
+  assert.equal(attempts,2);
+  assert.equal((await account()).status,303);
 });

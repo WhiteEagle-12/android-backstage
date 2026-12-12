@@ -1,3 +1,5 @@
+import express from 'express';
+import {phoneRoutes} from '../phone-api.mjs';
 import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
@@ -108,44 +110,31 @@ test("directCandidates never probes link-local metadata or loopback addresses", 
   assert.deepEqual(out, ["100.64.0.10", "192.168.1.44"]);
 });
 
-test("app-releases supports external zero-egress HTTPS update URLs and rejects non-HTTPS", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bs-rel-"));
-  try {
-    const sha = "a".repeat(64);
-    const releases = createAppReleases({ directory: dir, base: "https://relay.android-backstage.com/work" });
-    fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify({
-      versionCode: 237,
-      versionName: "2.0.0-dev.37",
-      file: "android-backstage-2.0.0-dev.37.apk",
-      sha256: sha,
-      size: 10035728,
-      url: "https://github.com/WhiteEagle-12/android-backstage/releases/download/v2.0.0-dev.37/android-backstage-2.0.0-dev.37.apk",
-    }));
-    const ext = releases.latest();
-    assert.equal(ext.url, "https://github.com/WhiteEagle-12/android-backstage/releases/download/v2.0.0-dev.37/android-backstage-2.0.0-dev.37.apk");
-    assert.equal(ext.versionCode, 237);
-
-    // Non-HTTPS external URLs fail closed
-    fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify({
-      versionCode: 237,
-      versionName: "2.0.0-dev.37",
-      file: "android-backstage-2.0.0-dev.37.apk",
-      sha256: sha,
-      url: "http://evil.example/app.apk",
-    }));
-    assert.equal(releases.latest(), null);
-
-    // Local fallback still works when external url is omitted
-    fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify({
-      versionCode: 237,
-      versionName: "2.0.0-dev.37",
-      file: "backstage-2.0.0-dev.37.apk",
-      sha256: sha,
-    }));
-    assert.equal(releases.latest().url, "https://relay.android-backstage.com/work/app/download/backstage-2.0.0-dev.37.apk");
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+test("phone update manifest rejects missing, changed or untrusted builds over HTTP", async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),"bs-rel-"));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const base="https://relay.android-backstage.com/work";
+  const app=express();
+  phoneRoutes(app,{base,connections:{},auth:{},appReleases:createAppReleases({directory:dir,base})});
+  const server=await new Promise(r=>{const s=app.listen(0,'127.0.0.1',()=>r(s));});
+  t.after(()=>server.close());
+  const url="http://127.0.0.1:"+server.address().port+"/work/app/";
+  const bytes=Buffer.from("release fixture"),file="backstage-2.0.15.apk";
+  const row={versionCode:259,versionName:"2.0.15",file,size:bytes.length,sha256:crypto.createHash('sha256').update(bytes).digest('hex')};
+  const publish=extra=>fs.writeFileSync(path.join(dir,"latest.json"),JSON.stringify({...row,...extra}));
+  const external="https://github.com/WhiteEagle-12/android-backstage/releases/download/v2.0.15/"+file;
+  publish({url:external});
+  assert.equal((await (await fetch(url+"latest")).json()).url,external);
+  for(const source of ["http://github.com/app.apk","https://example.com/app.apk","https://user@github.com/app.apk"]){
+    publish({url:source});assert.equal((await fetch(url+"latest")).status,404);
   }
+  publish({});
+  assert.equal((await fetch(url+"latest")).status,404);
+  fs.writeFileSync(path.join(dir,file),bytes);
+  assert.equal((await (await fetch(url+"latest")).json()).url,base+"/app/download/"+file);
+  assert.deepEqual(Buffer.from(await (await fetch(url+"download/"+file)).arrayBuffer()),bytes);
+  fs.writeFileSync(path.join(dir,file),Buffer.alloc(bytes.length));
+  assert.equal((await fetch(url+"latest")).status,404);
 });
 
 test("POST /work/account/delete requires Origin + confirmation and wipes owner, devices, grants, and artifacts", async () => {
@@ -234,6 +223,10 @@ test("artifacts with R2 offloads pulled files to presigned 302 redirect and shre
         assert.ok(fs.existsSync(localPath));
         return { id: "obj1", key: "work-pulls/obj1", url: "https://acct.r2.cloudflarestorage.com/bucket/work-pulls/obj1?sig=1", expiresAt: Date.now() + 300_000 };
       },
+      presignGet(key,ttl) {
+        assert.ok(ttl>0&&ttl<=300);
+        return "https://acct.r2.cloudflarestorage.com/bucket/"+key+"?sig=1";
+      },
       async deleteObject(key) { deleted.push(key); return true; },
       close() {},
     };
@@ -259,8 +252,9 @@ test("artifacts with R2 offloads pulled files to presigned 302 redirect and shre
       size: payload.length,
       sha256,
       r2Key: uploaded.key,
-      r2Url: uploaded.url,
+
     });
+    assert.doesNotMatch(fs.readFileSync(path.join(dir,'artifacts',saved.artifactId+'.json'),'utf8'), /https:|sig=/);
     // Local temp file must be shredded immediately once offloaded to R2
     assert.equal(fs.existsSync(tmp), false);
 

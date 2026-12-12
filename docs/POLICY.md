@@ -1,30 +1,20 @@
 # Screen policy
 
-The user keeps using the phone while an agent works on it. Every tool that
-touches the UI takes an optional `display`; the agent creates a headless
-virtual display and does its work there.
+The user keeps using the phone while an agent works on a private virtual display.
 
-1. **Background shell first.** `android.shell`, `pm`, `am`, `settings`,
-   `dumpsys`, `cmd` finish most tasks without any display.
-2. **UI on the virtual display.** `android.vd_open {query}` starts the display
-   if needed, launches the app there, and returns `display=N`. Pass that `N`
-   to `tap`, `tap_text`, `type`, `swipe`, `key`, `ui_tree`, `screenshot`.
-   `android.vd_screenshot` reads that display's own frame buffer. Audio still
-   plays from the phone.
-3. **Real screen only when the task needs the user to see it there.** Prepare
-   everything on the virtual display, then `android.vd_handoff {package}` moves
-   the task to the phone screen as the last step.
-4. Never `HOME`, wake, or screenshot the real screen as a side effect. If an
-   app refuses the virtual display (some banking/DRM apps render black), say
-   so and ask before using the real screen.
+1. Use background tools first. `android.devices`, `android.packages`, `android.logs`, `android.file`, and `android.device` status calls do not need a UI session.
+2. Start UI work with `android.task` operation `begin`. Use the returned `sessionId` for `android.observe`, `android.open`, `android.tap`, `android.type`, `android.key`, `android.gesture`, `android.scroll`, `android.wait`, and `android.sequence`.
+3. Use `android.task` operation `handoff` with `confirmed:true` only when the user needs the prepared task on the physical screen.
+4. Finish owned sessions with `android.task` operation `finish`. This releases the private display and files owned by that session.
+5. Never wake, press Home on, or capture the physical screen as a side effect.
+6. Never choose a different device when the named device is missing or offline.
 
-The display is trusted, public, and keeps its own focus, so taps there never
-steal focus from what the user is doing. It is released automatically after
-five idle minutes so the phone can doze.
+Private sessions do not unlock the phone. Foreground sessions require the explicit
+foreground confirmation and show the user a screen-control notification.
 
-## Act, do not check
+Blocked apps are enforced by the phone daemon. Enabling the optional command-line
+tool bypasses that fence, so keep that setting off unless the task needs it.
 
-- No status, help, dumpsys, screenshot, or focus check before the action.
-- When the action succeeds, stop. No confirmation screenshot.
-- Retry a failed action once, then report what failed.
-- Never switch to a different device than the one named.
+UI actions are observation-bound when possible. Read a fresh observation before
+using a target. Treat `unknown` delivery as a state that needs inspection before
+another write. Reuse the same `requestId` only to retrieve an earlier receipt.

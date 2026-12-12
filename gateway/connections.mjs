@@ -58,7 +58,7 @@ export function createConnections({directory,relayUrl,relayInternalUrl=null,rela
           if(!cached||!devices[id])continue;
           const targetFile=phoneFile(id);
           if(!fs.existsSync(targetFile))continue;
-          try{await writePrivateJsonAsync(targetFile,sealForDisk(id,cached));}catch(e){log(`flush ${id}: ${e.message}`);}
+          try{await writePrivateJsonAsync(targetFile,sealForDisk(id,cached),()=>phoneCache.get(id)===cached&&!!devices[id]);}catch(e){log(`flush ${id}: ${e.message}`);}
         }
       }
     })().finally(()=>{flushing=null;});
@@ -237,7 +237,7 @@ export function createConnections({directory,relayUrl,relayInternalUrl=null,rela
     for(const cid of uniqueIncoming)if(!existingClients.has(cid))newCount++;
     if(activeGrants.length+newCount>limits.maxAssistants){
       const noun=limits.maxAssistants===1?'1 connected assistant':`${limits.maxAssistants} connected assistants`;
-      throw new ConnectionError('plan_limit',`Your ${limits.name} plan includes up to ${noun}. Remove an existing assistant in Backstage or upgrade to Pro for unlimited assistants.`);
+      throw new ConnectionError('plan_limit',`Your ${limits.name} plan includes up to ${noun}. Remove an assistant in Backstage before you add another.`);
     }
   }
   function authorize(ownerId,clientId,clientName,access='all') {
@@ -275,6 +275,19 @@ export function createConnections({directory,relayUrl,relayInternalUrl=null,rela
     const filePath=linkPath(target);const config=readLinkConfig(target);
     if(!config)throw new ConnectionError('device_link_revoked',`"${target.name}" has no working link.`);
     return call({...config,...linkIoHooks(target),file:config,filePath,directUrl:null,transportRelayUrl:transportFor(config)},name,args,{...(opts.subOwner?{subOwner:opts.subOwner}:{})});
+  }
+  async function disconnect(deviceId) {
+    const problem=()=>new ConnectionError('disconnect_failed','Backstage could not confirm that all phone links were removed. Check your devices and try again.');
+    let config;
+    try { config=readPhoneFile(deviceId); } catch { throw problem(); }
+    if(!config?.apiKey?.startsWith('bsc_'))return;
+    try {
+      const response=await fetchImpl(relayBase(config)+'/v1/connection',{method:'DELETE',headers:{Authorization:'Bearer '+config.apiKey},signal:AbortSignal.timeout(5000)});
+      const reply=await response.json();
+      // A retry after a lost DELETE response can find an already revoked credential.
+      if(response.ok&&reply?.ok===true||response.status===401&&reply?.error==='unauthorized')return;
+    } catch { /* Preserve the local record so deletion can be retried. */ }
+    throw problem();
   }
   function clearWebhooksForGrant(grantId,{keepDeviceIds=null}={}) {
     let changed=false;
@@ -341,37 +354,29 @@ export function createConnections({directory,relayUrl,relayInternalUrl=null,rela
     },
     async remove(ownerId,deviceId) {
       const device=findOwned(ownerId,deviceId);if(!device||device.id!==deviceId)throw new ConnectionError('unknown_device','Device not found.');
-      let config=null;try{config=readPhoneFile(deviceId);}catch{}
+      await disconnect(deviceId);
       dropAgentIndex(deviceId);
       phoneCache.delete(deviceId);dirtyPhones.delete(deviceId);
       delete devices[deviceId];probeCache.delete(deviceId);lanCache.delete(deviceId);routes.delete(deviceId);saveDevices();fs.rmSync(phoneFile(deviceId),{force:true});
       for(const id of grantIds()){const row=readGrant(id);if(row&&Array.isArray(row.access)&&row.access.includes(deviceId)){row.access=row.access.filter(x=>x!==deviceId);writeGrant(id,row);}}
-      if(config?.relayUrl&&config?.apiKey&&String(config.apiKey).startsWith('bsc_')){
-        try{await fetchImpl(relayBase(config)+'/v1/connection',{method:'DELETE',headers:{Authorization:'Bearer '+config.apiKey},signal:AbortSignal.timeout(5000)});}catch{}
-      }
     },
     /** Revoke all grants and delete all devices/links for an owner (account deletion). */
     async removeAllForOwner(ownerId) {
       if(!OWNER_ID.test(ownerId||''))return {grantIds:[],deviceIds:[]};
+      const ownedDevices=ownerDevices(ownerId).map(d=>d.id);
+      await Promise.all(ownedDevices.map(disconnect));
       const ownedGrants=grantIds().filter(id=>readGrant(id)?.ownerId===ownerId);
       for(const id of ownedGrants){
         fs.rmSync(grantFile(id),{force:true});
         fs.rmSync(grantFile(id)+'.revoked',{force:true});
         work.delete(id);
       }
-      const ownedDevices=ownerDevices(ownerId).map(d=>d.id);
-      const revokes=[];
       for(const deviceId of ownedDevices){
-        let config=null;try{config=readPhoneFile(deviceId);}catch{}
         dropAgentIndex(deviceId);
         phoneCache.delete(deviceId);dirtyPhones.delete(deviceId);
         delete devices[deviceId];probeCache.delete(deviceId);lanCache.delete(deviceId);routes.delete(deviceId);fs.rmSync(phoneFile(deviceId),{force:true});
-        if(config?.relayUrl&&config?.apiKey&&String(config.apiKey).startsWith('bsc_')){
-          revokes.push(fetchImpl(relayBase(config)+'/v1/connection',{method:'DELETE',headers:{Authorization:'Bearer '+config.apiKey},signal:AbortSignal.timeout(5000)}).catch(()=>{}));
-        }
       }
       if(ownedDevices.length)saveDevices();
-      if(revokes.length)await Promise.all(revokes);
       return {grantIds:ownedGrants,deviceIds:ownedDevices};
     },
     async status(grantId,ref) {
@@ -427,7 +432,7 @@ export function createConnections({directory,relayUrl,relayInternalUrl=null,rela
         const limits=limitsFor(ownerId);
         if(ownerDevices(ownerId).length>=limits.maxDevices){
           const noun=limits.maxDevices===1?'1 Android device':`${limits.maxDevices} Android devices`;
-          throw new ConnectionError('plan_limit',`Your ${limits.name} plan includes up to ${noun}. Remove a device or upgrade to Pro to add more.`);
+          throw new ConnectionError('plan_limit',`Your ${limits.name} plan includes up to ${noun}. Remove a device before you add another.`);
         }
       }
       const label=deviceId?devices[deviceId].name:uniqueName(ownerId,name);
@@ -447,7 +452,7 @@ export function createConnections({directory,relayUrl,relayInternalUrl=null,rela
                 const limits=limitsFor(ownerId);
                 if(ownerDevices(ownerId).length>=limits.maxDevices){
                   const noun=limits.maxDevices===1?'1 Android device':`${limits.maxDevices} Android devices`;
-                  throw new ConnectionError('plan_limit',`Your ${limits.name} plan includes up to ${noun}. Remove a device or upgrade to Pro to add more.`);
+                  throw new ConnectionError('plan_limit',`Your ${limits.name} plan includes up to ${noun}. Remove a device before you add another.`);
                 }
               }
               writePhoneFile(targetId,config);
@@ -462,8 +467,8 @@ export function createConnections({directory,relayUrl,relayInternalUrl=null,rela
     },
     // ---- calls -------------------------------------------------------------
     /** Encrypt and send one tool call to one resolved device. Errors carry a `code`. */
-    async call(name,args,grantId,{device}={}) {
-      const target=device||resolveDevice(grantId);
+    async call(name,args,grantId,{device,busyRetries={left:4}}={}) {
+      const target=resolveDevice(grantId,device?.id);
       if(!active(grantId))throw new ConnectionError('access_revoked','This assistant’s access was removed.');
       if(readGrant(grantId)?.paused)throw new ConnectionError('assistant_paused','The owner paused this assistant in Backstage. Ask them to resume it.');
       const filePath=linkPath(target);
@@ -473,16 +478,22 @@ export function createConnections({directory,relayUrl,relayInternalUrl=null,rela
         const directUrl=await directUrlFor(target,config);
         routes.set(target.id,directUrl?'direct':'relay');
         // Host environment credentials must never be resolved into a user's link.
+        const callId='call-'+crypto.randomBytes(8).toString('hex');
         const send=()=>call({...config,...linkIoHooks(target),file:config,filePath,directUrl:null,transportRelayUrl:transportFor(config)},name,args,{
-          authorize:()=>{if(!active(grantId))throw new ConnectionError('access_revoked','This assistant’s access was removed.');if(readGrant(grantId)?.paused)throw new ConnectionError('assistant_paused','The owner paused this assistant in Backstage. Ask them to resume it.');},
-          subOwner:grantId,
+          authorize:()=>{resolveDevice(grantId,target.id);if(!active(grantId))throw new ConnectionError('access_revoked','This assistant’s access was removed.');if(readGrant(grantId)?.paused)throw new ConnectionError('assistant_paused','The owner paused this assistant in Backstage. Ask them to resume it.');},
+          subOwner:grantId,callId,
           directUrl,
           onRoute:(route,why)=>{routes.set(target.id,route==='relay'&&directUrl?'relay_after_direct':route);if(route==='relay'&&directUrl){directRoutes?.failed(target.id);log(`${target.name}: ${name} fell back to the relay (${why})`);}}});
-        // A full relay queue sent nothing to the phone, so waiting and sending again is safe.
+        // Share the retry allowance across every chunk of one transfer. A
+        // rejection before enqueue is the only safe reason to submit again.
         let result;
-        for(let wait=200,started=Date.now();;wait=Math.min(wait*2,2000)){
+        for(let wait=200;;wait*=2){
           try{result=await send();break;}
-          catch(e){if(e?.code!=='relay_busy'||e?.inputDelivered!==false||Date.now()-started>30_000)throw e;await new Promise(r=>setTimeout(r,wait*(0.5+Math.random())));}
+          catch(e){
+            if(e?.code!=='relay_busy'||e?.inputDelivered!==false||busyRetries.left<=0)throw e;
+            busyRetries.left--;
+            await new Promise(r=>setTimeout(r,wait*(0.5+Math.random()*0.5)));
+          }
         }
         if(target.id&&devices[target.id]?.needsReconnect)markLink(target.id,{needsReconnect:false,lastError:null});
         recordWork(grantId,target.id,name,args,result);

@@ -1,15 +1,12 @@
 # Android Backstage
 
-Let an AI agent operate your real Android phone on a hidden virtual display while you keep using it.
+Android Backstage lets an assistant use apps on a private display on your Android phone.
+You can keep using the main screen. Android shares some resources across displays, including audio and the clipboard.
+Some apps require a visible screen or an unlocked phone.
 
-Android Backstage is one APK and one lightweight Node relay. The APK pairs once with your phone's own Wireless debugging and runs a `shell`-user (`uid 2000`) daemon that drives UIs on a **private headless virtual display**, reads compact accessibility trees, records MP4 clips, installs APKs, and enforces an on-device **Privacy Fence** so any sensitive apps you block (banking, password vaults, galleries, etc.) stay off-limits to agents.
-
-No root. No Shizuku. No USB cable. No PC required. Works over Wi-Fi and 5G cellular.
-
-```text
-Hosted OAuth MCP:   agent (ChatGPT / Claude / Cursor) ─ HTTPS ─► gateway ─ E2EE ─► relay ◄─ outbound HTTPS ─ phone daemon
-Zero-Knowledge E2EE: agent (Claude Code / Cursor CLI)  ─ stdio ─► local CLI ─ E2EE ─► relay (or direct LAN) ◄─ phone daemon
-```
+Setup requires Android 11 or later, Wi-Fi and Wireless debugging. The app uses a helper with Android shell privileges.
+The hosted setup needs no USB cable or separate computer. The local bridge runs on your computer.
+Mobile data and work while locked are optional. A restart can require Wireless debugging again.
 
 - **Website & setup:** [android-backstage.com](https://android-backstage.com/)
 - **Live benchmarks:** [android-backstage.com/benchmarks](https://android-backstage.com/benchmarks/)
@@ -17,7 +14,7 @@ Zero-Knowledge E2EE: agent (Claude Code / Cursor CLI)  ─ stdio ─► local CL
 
 ## Two Ways to Connect
 
-### 1. Hosted OAuth MCP (1-click, works with cloud & desktop agents)
+### 1. Hosted MCP with OAuth
 
 1. **Phone:** Install the latest APK from [android-backstage.com](https://android-backstage.com/) or [GitHub Releases](https://github.com/WhiteEagle-12/android-backstage/releases), sign in, and approve Wireless debugging once.
 2. **Agent:** Add the MCP server URL:
@@ -38,27 +35,32 @@ gemini mcp add --transport http android-backstage https://relay.android-backstag
 
 3. **Approve:** Enter your Backstage email, check the digits on your phone, and tap **Allow**.
 
-> **Privacy note:** On the hosted MCP path, the gateway holds vault-sealed device link keys and decrypts commands/results in memory to forward them to cloud assistants (Cloudflare terminates TLS on assistant↔gateway traffic, and the blind relay forwards opaque ciphertext envelopes for phone calls). For zero-knowledge E2EE where only your machine and phone hold keys, use the Local E2EE Bridge below. On-device blocked apps are always enforced inside the phone daemon (note that enabling optional developer shell access bypasses Blocked apps).
+The hosted gateway can read calls, results and file contents. It stores link keys and keeps recent results to prevent duplicate actions.
+The assistant provider receives the results. Alerts travel separately and can reach a configured webhook.
+See [data handling](docs/PRIVACY-BOUNDARY.md).
 
-### 2. Self-Hosted Relay & Zero-Knowledge Local Bridge
+### 2. Self-Hosted Relay & Local Bridge
 
-Want the entire stack on your own hardware so our hosted servers are never in the path? Run your own source-available relay (`relay/server.mjs`) and use the local stdio E2EE bridge (SPAKE2 + AES-256-GCM; link keys stay strictly on your machine and phone):
+The CLI keeps the phone link on your own computer. The relay forwards encrypted commands and results.
+Use HTTPS for connections outside the host. Keep the account key out of command history.
 
 ```bash
-RELAY_ALLOW_PUBLIC_PAIR=1 node relay/server.mjs
+HOST=127.0.0.1 RELAY_ALLOW_PUBLIC_PAIR=0 node relay/server.mjs
+# In another terminal, supply BACKSTAGE_API_KEY from your secret store.
 node cli/backstage.mjs pair --relay-url https://your-relay.example --name phone
 ./scripts/backstage-e2ee-mcp.sh --device phone --print-config
 ```
 
 See [`docs/SETUP.md`](docs/SETUP.md) and [`docs/E2EE-BRIDGE.md`](docs/E2EE-BRIDGE.md) for self-hosting instructions.
 
-## Key Capabilities
+## Access and limits
 
-- **Hidden Virtual Display + Handoff:** Agents open, read, tap, type, scroll, and record MP4 clips on a private display while your physical screen stays untouched. Hand off to the real screen only when you want.
-- **Fast & Token-Light:** Consolidated 23-tool MCP surface (~2.1k upfront tokens, including opt-in on-device `android_shell`), Binder IPC + pooled `UiAutomation`, compact 1-line screen output with auto-diff, and scaled WebP screenshots.
-- **On-Device Privacy Fence & Live Peek:** Hard-block sensitive apps (banking, vaults, gallery) directly inside the phone daemon; glance at backstage activity live, approve sensitive actions with Prepare & Confirm, or pause/revoke any agent in one tap.
-- **Real-Device Dev & QA Loop:** Build APKs, install onto real hardware without a USB cable, launch backstage, pull crash logs/ANRs/frame-jank stats, and grab MP4 failure recordings in a single call.
-- **Self-Healing Connectivity:** Auto-approves saved password-protected Wi-Fi access points, survives Wi-Fi → 5G handoffs in under a second, and works outbound-only with no open ports.
+- Private tasks can open an app, inspect controls and send input. A confirmed handoff can move work to the main screen.
+- Blocked apps restrict direct interaction. Other apps can still expose shared information. Command-line access can bypass these restrictions.
+- The phone can ask for approval. A prompt is optional for many actions. Approve only assistants you trust.
+- File tools check transfer integrity. A lost write response can mean that the action already ran. Check its receipt before trying again.
+- Recording needs a private session and an eligible hosted plan. Save the recording before you finish the session.
+- Android can stop the helper. If the phone goes offline, open Backstage and check its connection.
 
 ## Repository Layout
 
@@ -68,8 +70,8 @@ See [`docs/SETUP.md`](docs/SETUP.md) and [`docs/E2EE-BRIDGE.md`](docs/E2EE-BRIDG
 | `app/hosttest/` | Host-JDK self-tests for the embedded ADB & SPAKE2 client (`bash app/hosttest/run.sh`) |
 | `relay/` | Zero-dependency Node blind ciphertext relay (`node --test relay/test/*.test.mjs`) |
 | `gateway/` | Multi-user OAuth & Streamable HTTP MCP gateway (`node --test gateway/test/*.test.mjs`) |
-| `cli/` | `android-backstage` CLI & zero-knowledge E2EE stdio MCP bridge (`node --test cli/test/*.test.mjs`) |
-| `deploy/` | Docker Compose + zero-extra-cost GCP GCE / Cloudflare R2 deployment templates |
+| `cli/` | `android-backstage` CLI & encrypted local MCP bridge (`node --test cli/test/*.test.mjs`) |
+| `deploy/` | Docker Compose + Google Cloud and Cloudflare R2 deployment templates |
 | `docs/` | `ARCHITECTURE.md`, `SECURITY.md`, `PRIVACY-BOUNDARY.md`, `SETUP.md`, `E2EE-BRIDGE.md`, `TOOL-CONTRACT.md` |
 
 ## Requirements & License

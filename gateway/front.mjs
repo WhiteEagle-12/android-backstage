@@ -9,7 +9,11 @@ const relayUpstreamHost = (relayHost === '0.0.0.0' || relayHost === '::') ? '127
 const relayPort = Number(process.env.BACKSTAGE_INTERNAL_RELAY_PORT || 18420);
 const workHost = process.env.BACKSTAGE_WORK_UPSTREAM_HOST || '127.0.0.1';
 const workPort = Number(process.env.BACKSTAGE_WORK_UPSTREAM_PORT || 18424);
-const relay = await createRelay({port:relayPort,host:relayHost,zeroRetention});
+const cloud = process.env.BACKSTAGE_CLOUD_MODE === '1';
+if(cloud && (!zeroRetention || !(process.env.RELAY_INTERNAL_TOKEN||process.env.RELAY_ADMIN_TOKEN) || process.env.RELAY_ALLOW_PUBLIC_PAIR === '1')){
+  throw new Error('Cloud mode requires temporary relay storage and authenticated pairing.');
+}
+const relay = await createRelay({port:relayPort,host:relayHost,zeroRetention,...(cloud?{allowPublicPair:false}:{})});
 const relayAgent = new http.Agent({keepAlive:true,keepAliveMsecs:15000,maxSockets:2048,maxFreeSockets:256});
 const workAgent = new http.Agent({keepAlive:true,keepAliveMsecs:15000,maxSockets:2048,maxFreeSockets:256});
 const front = http.createServer((req,res)=>{
@@ -47,8 +51,8 @@ const front = http.createServer((req,res)=>{
     });
     upstream.setTimeout(660000,()=>upstream.destroy());
     upstream.on('error',e=>{
-      // Refused: the service is down. Reset at once on a kept-alive socket: the service closed it while idle.
-      const unsent=e.code==='ECONNREFUSED'||e.code==='ECONNRESET'&&upstream.reusedSocket&&Date.now()-sentAt<1000;
+      // Refused: the service is down. A reset after sending a write cannot prove that it did not run.
+      const unsent=e.code==='ECONNREFUSED'||['GET','HEAD'].includes(req.method)&&e.code==='ECONNRESET'&&upstream.reusedSocket&&Date.now()-sentAt<1000;
       if(body&&unsent&&!closed&&!res.headersSent&&Date.now()-started<45_000){setTimeout(()=>{if(!closed)forward(body,started);},e.code==='ECONNREFUSED'?500:0);return;}
       if(!res.headersSent){res.writeHead(502,{'content-type':'application/json'});res.end('{"error":"service_unavailable"}');}else if(!res.writableEnded){res.end();}
     });

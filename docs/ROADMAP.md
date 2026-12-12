@@ -44,9 +44,8 @@ entire interaction; tool-name filtering is not sufficient.
 
 ## Release boundary
 
-This is an alpha, not an app-store-ready hosted service. Billing, a team
-console, horizontal scaling, autonomous visual regression discovery and a
-signed production update channel are not implemented. They should follow
-successful real-device recovery tests and a small private QA pilot. Avoid
-expanding the action surface before recovery, permissions and evidence have
-been tested under interruptions on every supported phone.
+This is an alpha, not an app-store-ready hosted service. Hosted billing exists,
+but a team console and horizontal scaling are not implemented. Autonomous visual
+regression discovery, a signed production update channel, and independent
+distribution review remain launch work. Complete real-device recovery tests and
+a small private QA pilot before expanding the action surface.

@@ -185,9 +185,6 @@ export function createOwners({stateFile, origin, androidOrigins = [], mailer = n
       startedAt: row.trialStartedAt || null,
       endsAt: row.trialEndsAt || null,
       daysLeft,
-      promoEligible: basePlan === 'free',
-      promoPriceMonthly: '$4.50',
-      promoPercent: 50,
     };
   }
   function newRecoveryCodes(ownerId) {
@@ -474,6 +471,17 @@ export function createOwners({stateFile, origin, androidOrigins = [], mailer = n
       if (!ownerId) throw new Error('No account found for that email. Create an account instead.');
       return ownerId;
     },
+    // Keep provider identifiers out of the public account response.
+    checkoutFor(ownerId) { return state.owners[ownerId]?.pendingCheckout || null; },
+    saveCheckout(ownerId, pending) {
+      if (pending) state.owners[ownerId].pendingCheckout = pending;
+      else delete state.owners[ownerId].pendingCheckout;
+      save();
+    },
+    subscriptionFor(ownerId) {
+      const bill = state.owners[ownerId]?.billing;
+      return !bill || ['canceled', 'incomplete_expired'].includes(bill.status) ? null : bill;
+    },
     /** Permanently delete an owner, all passkeys, sessions, pending challenges, and email codes. */
     deleteOwner(ownerId, req = null, res = null) {
       if (!Object.hasOwn(state.owners, ownerId)) return false;
@@ -517,21 +525,16 @@ export function createOwners({stateFile, origin, androidOrigins = [], mailer = n
         if (!row.email || normalizePlan(row.plan) !== 'free' || typeof row.trialEndsAt !== 'number') continue;
         row.trialRemindersSent ||= {};
         const remaining = row.trialEndsAt - t;
-        let kind = null, subject = '', body = '';
-        if (remaining <= 0 && !row.trialRemindersSent.d0) {
-          kind = 'd0';
-          subject = 'Your Android Backstage Pro trial ends today — launch promo $4.50/mo';
-          body = `Your 7-day Android Backstage Pro free trial ends today.\n\nNo card was collected, so your account automatically switches to the Personal plan (free forever: 1 device, 1 assistant, 1 virtual display).\n\nWant to keep Pro (5 devices, parallel virtual displays, screen recording, webhooks, and 128 MB transfers)? Subscribe during our first month of launch to lock in 50% off — $4.50/mo monthly (was $9/mo) or $42/yr yearly ($3.50/mo, was $84/yr) for as long as you keep your subscription active:\n\n${resolvedAccountUrl}\n`;
-        } else if (remaining > 0 && remaining <= DAY_MS && !row.trialRemindersSent.d1) {
-          kind = 'd1';
-          subject = '1 day left on your Android Backstage Pro trial — first-month launch promo';
-          body = `You have 1 day left on your 7-day Android Backstage Pro free trial.\n\nWhen the trial ends tomorrow, your account switches to Personal (free) with no charge. Subscribe during our first month of launch to lock in 50% off — $4.50/mo monthly or $42/yr yearly ($3.50/mo) for as long as you keep your subscription active:\n\n${resolvedAccountUrl}\n`;
-        } else if (remaining > DAY_MS && remaining <= 3 * DAY_MS && !row.trialRemindersSent.d3) {
-          kind = 'd3';
-          subject = '3 days left on your Android Backstage Pro trial';
-          body = `You have 3 days left on your 7-day Android Backstage Pro free trial.\n\nNo credit card is on file — if you do nothing, your account simply switches to Personal (free) when the trial ends. Subscribe during our first month of launch to lock in 50% off — $4.50/mo monthly or $42/yr yearly ($3.50/mo) for as long as you keep your subscription active:\n\n${resolvedAccountUrl}\n`;
-        }
-        if (!kind) continue;
+        if (row.trialConvertedAt || row.billing?.subscriptionId || remaining <= -DAY_MS) continue;
+        const days = Math.ceil(remaining / DAY_MS);
+        if (![0,1,3].includes(days)) continue;
+        const kind = 'd' + days;
+        if (row.trialRemindersSent[kind]) continue;
+        const subject = days === 0 ? 'Your Android Backstage Pro trial ended' :
+          `${days} ${days===1?'day':'days'} left on your Android Backstage Pro trial`;
+        const change = days === 0 ? 'You now have the free Personal plan.' :
+          'When the trial ends, your account switches to the free Personal plan.';
+        const body = `${change} There is no charge. Personal includes one phone, one assistant and one private screen.\n\nView your plan and limits in your account.\n${resolvedAccountUrl}\n`;
         try {
           await mailer.send(row.email, subject, body);
           row.trialRemindersSent[kind] = t;
@@ -558,10 +561,17 @@ export function createOwners({stateFile, origin, androidOrigins = [], mailer = n
       return { ownerId, plan: effectivePlanOf(ownerId), limits: planLimits(effectivePlanOf(ownerId)) };
     },
     /** Apply Stripe subscription state from billing webhooks. */
-    applySubscription(ownerId, { plan, status = 'active', customerId = null, subscriptionId = null, promoLocked = false, cancelAtPeriodEnd = false, currentPeriodEnd = null } = {}) {
+    applySubscription(ownerId, { eventId, checkoutId, plan, status = 'active', customerId = null, subscriptionId = null, promoLocked = false, cancelAtPeriodEnd = false, currentPeriodEnd = null } = {}) {
       if (!Object.hasOwn(state.owners, ownerId)) throw new Error('Unknown account.');
       const key = normalizePlan(plan);
       const row = state.owners[ownerId];
+      if (eventId && row.billing?.recentEvents?.includes(eventId)) return;
+      // A canceled subscription is terminal. A late payment or update for it
+      // cannot reactivate it, even if Stripe delivers the same event twice.
+      if (subscriptionId && row.billing?.subscriptionId===subscriptionId &&
+          ['canceled','incomplete_expired'].includes(row.billing.status)) return;
+      if (subscriptionId && row.billing?.subscriptionId && row.billing.subscriptionId!==subscriptionId &&
+          !['canceled','incomplete_expired'].includes(row.billing.status)) return;
       row.plan = key;
       row.planUpdatedAt = now();
       if (key !== 'free' && typeof row.trialEndsAt === 'number' && row.trialEndsAt > now()) {
@@ -569,8 +579,10 @@ export function createOwners({stateFile, origin, androidOrigins = [], mailer = n
       } else if (key === 'free' && typeof row.trialEndsAt === 'number' && row.trialEndsAt > now()) {
         row.trialEndsAt = now();
       }
+      if(checkoutId && row.pendingCheckout?.id===checkoutId)delete row.pendingCheckout;
       row.billing = {
         ...(row.billing || {}),
+        ...(eventId?{recentEvents:[...(row.billing?.recentEvents || []),eventId].slice(-64)}:{}),
         customerId: customerId || row.billing?.customerId || null,
         subscriptionId: subscriptionId || row.billing?.subscriptionId || null,
         status,
@@ -582,9 +594,13 @@ export function createOwners({stateFile, origin, androidOrigins = [], mailer = n
       save();
       return { ownerId, plan: effectivePlanOf(ownerId), billing: row.billing };
     },
-    markBillingStatus(ownerId, status) {
+    markBillingStatus(ownerId, status, eventId, subscriptionId) {
       if (!Object.hasOwn(state.owners, ownerId)) return false;
-      state.owners[ownerId].billing = { ...(state.owners[ownerId].billing || {}), status, updatedAt: now() };
+      const bill=state.owners[ownerId].billing;
+      if(!bill||['canceled','incomplete_expired'].includes(bill.status)||!subscriptionId||bill.subscriptionId!==subscriptionId)return false;
+      if(eventId && bill.recentEvents?.includes(eventId))return false;
+      if(eventId)bill.recentEvents=[...(bill.recentEvents || []),eventId].slice(-64);
+      bill.status=status;bill.updatedAt=now();
       save();
       return true;
     },

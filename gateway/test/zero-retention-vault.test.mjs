@@ -170,6 +170,8 @@ test('zeroRetention artifacts burn pulled files after single download and purge 
   t.after(() => srv.close());
   const url = `http://127.0.0.1:${srv.address().port}/work/artifacts/${saved.artifactId}/download`;
 
+  const head = await fetch(url, { method: "HEAD", headers: { Authorization: "Bearer " + saved.downloadToken } });
+  assert.equal(head.status, 200);
   const first = await fetch(url, { headers: { Authorization: 'Bearer ' + saved.downloadToken } });
   assert.equal(first.status, 200);
   assert.deepEqual(Buffer.from(await first.arrayBuffer()), payload);

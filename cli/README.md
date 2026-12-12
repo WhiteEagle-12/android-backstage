@@ -1,6 +1,6 @@
 # Android Backstage CLI
 
-Zero-dependency Node ≥ 20 script used by Cloud Agents and by
+Zero-dependency Node ≥ 22 script used by Cloud Agents and by
 `scripts/phone-mcp.sh` / `scripts/ship-apk.sh`. Encrypts every tool call
 before it reaches the relay.
 

@@ -258,6 +258,7 @@ export async function createRelay(opts = {}) {
   const dataDir = path.resolve(opts.dataDir ?? process.env.RELAY_DATA_DIR ?? "./data");
   const publicUrl = (opts.publicUrl ?? process.env.RELAY_PUBLIC_URL ?? "").replace(/\/$/, "");
   const adminToken = opts.adminToken ?? process.env.RELAY_ADMIN_TOKEN ?? "";
+  const internalToken = opts.internalToken ?? (process.env.RELAY_INTERNAL_TOKEN || adminToken);
   const pollMs = opts.pollMs ?? Number(process.env.RELAY_POLL_MS || 25_000);
   const offlineMs = opts.offlineMs ?? Number(process.env.RELAY_OFFLINE_MS || 45_000);
   // A phone that polled recently is usually mid-reconnect (Wi-Fi roam, daemon relaunch).
@@ -342,7 +343,15 @@ export async function createRelay(opts = {}) {
     return store.deviceById(account.deviceId)?.accountId || account.id;
   }
   function webhookKey(account) {
-    return account.connection ? `dev:${account.deviceId}` : account.id;
+    return account.connection ? `conn:${account.id}` : account.id;
+  }
+  function endConnection(id,scopeId) {
+    if(webhooks['conn:'+id]){
+      delete webhooks['conn:'+id];
+      saveWebhooks();
+    }
+    for(const client of eventStreams.get(scopeId)||[])if(client.connectionId===id)client.res.end();
+    for(const job of queue.list(id))if(job.state==='queued'||job.state==='running')queue.cancel(job.id);
   }
   function saveWebhooks() {
     if (zeroRetention) return;
@@ -361,7 +370,9 @@ export async function createRelay(opts = {}) {
       deviceId: device.id,
       device: device.name,
       type: String(body.type || "event").slice(0, 64),
-      payload: body.payload && typeof body.payload === "object" ? body.payload : {},
+      // Older phones included notification text and shared items. Never cache or forward that content.
+      payload: body.type === "battery_low" && Number.isFinite(body.payload?.percent) && Number.isFinite(body.payload?.threshold)
+        ? { percent: body.payload.percent, threshold: body.payload.threshold } : {},
     };
     let list = eventsByAccount.get(accountId);
     if (!list) { list = []; eventsByAccount.set(accountId, list); }
@@ -377,7 +388,7 @@ export async function createRelay(opts = {}) {
         try { client.res.write(frame); } catch { streams.delete(client); }
       }
     }
-    const targets = [webhooks[accountId], webhooks[`dev:${device.id}`]].filter((h) => h?.url);
+    const targets = [webhooks[accountId], ...Object.values(webhooks).filter(h=>h.deviceId===device.id)].filter(h=>h?.url);
     for (const hook of targets) {
       const raw = JSON.stringify(entry);
       const headers = { "content-type": "application/json" };
@@ -453,7 +464,7 @@ export async function createRelay(opts = {}) {
       dashboard.observe(req,res,principal,url.pathname);
       const internalKey = String(req.headers["x-backstage-internal-key"] || "");
       const internalOwner = String(req.headers["x-backstage-owner"] || "").slice(0, 80);
-      const internalAuthed = Boolean(adminToken && internalKey && hashesEqual(hashToken(internalKey), hashToken(adminToken)));
+      const internalAuthed = Boolean(internalToken && internalKey && hashesEqual(hashToken(internalKey), hashToken(internalToken)));
       const pairSubject = internalAuthed && internalOwner ? `owner:${internalOwner}` : ip;
       const rateKey = `${principal ? principal.id : pairSubject}:${url.pathname.startsWith('/v1/pair/') ? 'pair' : 'api'}`;
       const limit = url.pathname.startsWith('/v1/pair/') ? 120 : 3000;
@@ -670,7 +681,7 @@ export async function createRelay(opts = {}) {
         const device = requireDeviceAuth(req, store);
         const body = parseJsonBody(await readBody(req));
         if (!/^agt_[0-9a-f]{16}$/.test(body.agentId || '')) throw new HttpError(400, "invalid connection");
-        store.revokeConnection(device.id, body.agentId);
+        for(const id of store.revokeConnection(device.id, body.agentId))endConnection(id,device.accountId);
         json(res, 200, {ok:true}); return;
       }
 
@@ -709,9 +720,9 @@ export async function createRelay(opts = {}) {
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
         res.write(": connected\n\n");
         if (!streams) { streams = new Set(); eventStreams.set(scopeId, streams); }
-        const client = { res, deviceId: account.connection ? account.deviceId : null };
+        const client = { res, deviceId: account.connection ? account.deviceId : null, connectionId: account.connection ? account.id : null };
         streams.add(client);
-        req.on("close", () => {
+        res.on("close", () => {
           streams.delete(client);
           if (!streams.size) eventStreams.delete(scopeId);
         });
@@ -734,7 +745,8 @@ export async function createRelay(opts = {}) {
         }
         const body = parseJsonBody(await readBody(req, 8 * 1024));
         const { url: parsed } = await resolvePublicWebhook(body.url, { lookup: webhookLookup });
-        webhooks[key] = { url: parsed.toString(), secret: typeof body.secret === "string" ? body.secret.slice(0, 256) : "" };
+        requireAccount(req,store); // DNS may have taken longer than the life of this link.
+        webhooks[key] = { ...(account.connection?{deviceId:account.deviceId}:{}), url: parsed.toString(), secret: typeof body.secret === "string" ? body.secret.slice(0, 256) : "" };
         saveWebhooks();
         json(res, 200, { ok: true, webhook: { url: parsed.toString(), hasSecret: Boolean(webhooks[key].secret) } });
         return;
@@ -744,9 +756,8 @@ export async function createRelay(opts = {}) {
         const account = requireAccount(req, store);
         if (!account.connection) throw new HttpError(400, "not a connection token");
         const scopeId = eventAccountId(account);
-        delete webhooks[`dev:${account.deviceId}`];
-        saveWebhooks();
         const { droppedDeviceId } = store.revokeConnectionById(account.id);
+        endConnection(account.id,scopeId);
         if (droppedDeviceId) {
           queue.dropDevice(droppedDeviceId);
           eventsByAccount.delete(scopeId);
@@ -809,6 +820,7 @@ export async function createRelay(opts = {}) {
       if (url.pathname === "/v1/jobs" && req.method === "POST") {
         const account = requireAccount(req, store);
         const body = parseJsonBody(await readBody(req, MAX_ENVELOPE + 64000));
+        requireAccount(req, store);
         const device = resolveNamedDevice(store, account, body.device, body.expectedDeviceId);
         validateEnvelope(body.envelope);
         if (account.connection && body.envelope.from !== account.agentId) throw new HttpError(403, "wrong connection identity");
@@ -819,6 +831,14 @@ export async function createRelay(opts = {}) {
         const job = queue.enqueue(device.id, { id: body.id, accountId: account.id,
           envelope: body.envelope, expiresAt: Date.now() + clampTimeout(body.timeoutMs) });
         json(res, 202, { id: job.id, state: job.state }); return;
+      }
+      const receivedPath = /^\/v1\/jobs\/([a-zA-Z0-9_-]+)\/received$/.exec(url.pathname);
+      if (receivedPath && req.method === "POST") {
+        const account = requireAccount(req, store);
+        const job = queue.get(receivedPath[1]);
+        if (!job || job.accountId !== account.id) throw new HttpError(404, "unknown job");
+        if (!queue.received(job)) throw new HttpError(409, "no completed result");
+        json(res, 200, {ok:true}); return;
       }
       const jobPath = /^\/v1\/jobs\/([a-zA-Z0-9_-]+)$/.exec(url.pathname);
       if (jobPath && ["GET", "DELETE"].includes(req.method)) {
@@ -839,6 +859,7 @@ export async function createRelay(opts = {}) {
               res.off("close", closed);
             }
             if (gone.signal.aborted || res.destroyed) return;
+            requireAccount(req, store);
           }
         }
         json(res, 200, { id: job.id, state: job.state, cancelRequested: !!job.cancelRequested,
@@ -851,6 +872,7 @@ export async function createRelay(opts = {}) {
         const account = requireAccount(req, store);
         const raw = await readBody(req, MAX_ENVELOPE + 64_000);
         const body = parseJsonBody(raw);
+        requireAccount(req, store);
         const device = resolveNamedDevice(store, account, body.device, body.expectedDeviceId);
         validateEnvelope(body.envelope, Buffer.byteLength(raw));
         if (account.connection && body.envelope.from !== account.agentId) throw new HttpError(403, "wrong connection identity");

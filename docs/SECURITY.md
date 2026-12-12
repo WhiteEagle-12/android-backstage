@@ -1,4 +1,4 @@
-# Security model — 1.1 alpha
+# Security model
 
 A linked agent can run commands with Android's shell privileges. A full-trust
 link is powerful: it can install apps and interact with accounts already
@@ -56,7 +56,7 @@ the recovery state.
 
 ## Recovery and execution
 
-The relay persists queued jobs before acknowledgment and results before
+With persistent jobs enabled, the relay saves queued jobs before acknowledgment and results before
 returning them. Ownership is checked on result submission and status reads.
 Repeated job IDs must match the original device, owner and envelope. Queued
 cancellation removes executable work; running cancellation records a request
@@ -91,19 +91,21 @@ and fail closed on write errors.
 
 Files use the BSF1 format with a fresh 32-byte key per file, 1 MiB authenticated
 encryption chunks, and plaintext SHA-256 verification on the phone. Transport
-uploads resume in 8 MiB requests. Partial and published files expire after
-15 minutes. Spool and published storage each have a 2 GiB ceiling; published
-files are capped at 256, uploads at 128 total / 8 per account. The relay's
-single-file default is 512 MiB. Keep relay storage on a disk with headroom for
-both pools, queued envelopes and receipts.
+uploads resume in 8 MiB requests. In the normal relay mode, partial and
+published files expire after 15 minutes. Spool and published storage each have
+a 2 GiB ceiling; published files are capped at 256, uploads at 128 total / 8
+per account. The relay's normal single-file default is 512 MiB. Zero-retention
+mode reduces file and account quotas and limits file lifetime to 5 minutes.
+Keep relay storage on a disk with headroom for both pools, queued envelopes and
+receipts.
 
-The old checked-in signing key is compromised because it remains recoverable
-from Git history. It is removed from the current tree. Debug builds generate
-an ignored development key; release builds require externally supplied
-signing credentials. Existing installs signed with the old key need an
-explicit migration plan; deleting the repository file does not revoke it.
+Historical release note: an old checked-in signing key remains recoverable from
+Git history and must be treated as compromised. It is removed from the current
+tree. Debug builds generate an ignored development key; release builds require
+externally supplied signing credentials. Existing installs signed with the old
+key require an explicit migration or reinstall. Deleting the repository file
+does not revoke that key.
 
 Local workflow receipts contain decrypted arguments and results, may include
 sensitive app data, and are written with owner-only permissions. Do not commit
-or upload them without reviewing their contents. This alpha has not undergone
-an independent cryptographic audit or Play distribution review.
+or upload them without reviewing their contents. The project has no record of an independent cryptographic audit or Play distribution review.

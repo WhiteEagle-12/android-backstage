@@ -1,8 +1,8 @@
 # Android Backstage relay
 
-Zero-dependency Node 20+ process. The relay is a **blind forwarder**: it
-stores and copies encrypted envelopes and pairing bytes it cannot read.
-It never sees a tool name, argument, result, or file plaintext.
+The relay runs on Node 22 or later. It forwards encrypted command and result envelopes.
+The relay sees routing data and event metadata. It can read alert payloads, including content sent by older phones.
+The hosted gateway decrypts calls and results. See [the privacy boundary](../docs/PRIVACY-BOUNDARY.md).
 
 Phones long-poll over HTTPS; the agent CLI encrypts each call and POSTs
 `/v1/jobs` and polls short status requests. Pairing is SPAKE2 through `/v1/pair/session/*` (the password
@@ -16,20 +16,21 @@ node server.mjs
 ```
 
 On first start with an empty data dir the relay creates account `default`,
-prints the API key once, and writes it to `$RELAY_DATA_DIR/first-api-key.txt`
+and writes the initial API key to `$RELAY_DATA_DIR/first-api-key.txt`
 (mode 0600).
 
 ```bash
 export RELAY_DATA_DIR=./data
 export PORT=18421
 node server.mjs
-# copy the bsk_… key from stdout or data/first-api-key.txt
+# The log shows only the path to the key.
 ```
 
 Pair from the repo root (the CLI prints a `XXXX-YYYYYY` link code):
 
 ```bash
-node cli/backstage.mjs --relay-url http://127.0.0.1:18421 --api-key bsk_… pair --name phone
+# Supply BACKSTAGE_API_KEY securely. Use the same public relay URL on the phone.
+node cli/backstage.mjs --relay-url https://relay.example pair --name phone
 ```
 
 Type that code in the Android Backstage app.
@@ -41,7 +42,7 @@ docker build -t backstage-relay .
 docker run --rm -p 18421:18421 -v backstage-data:/data backstage-relay
 ```
 
-The key is printed in the container logs on first boot and stored at
+The container stores its initial account key at
 `/data/first-api-key.txt`.
 
 ## Environment
@@ -55,7 +56,9 @@ The key is printed in the container logs on first boot and stored at
 | `RELAY_ADMIN_TOKEN` | unset | enables account creation, key rotation and metrics |
 | `RELAY_POLL_MS` | `25000` | long-poll hold time |
 | `RELAY_OFFLINE_MS` | `45000` | device considered offline after this |
-| `RELAY_MAX_FILE_MB` | `512` | upload cap |
+| `RELAY_ZERO_RETENTION` | `1` in the server entry point | Temporary jobs, dashboard events and transfers |
+| `RELAY_ALLOW_PUBLIC_PAIR` | `1` outside cloud mode | Set to `0` before exposing a private server |
+| `RELAY_MAX_FILE_MB` | `128` or `512` with persistent jobs | Upload cap |
 
 `GET /health` is public. Agent endpoints under `/v1/devices`, `/v1/call`,
 `/v1/files` (upload), `/v1/pair/session` need `Authorization: Bearer <api key>`.
@@ -66,6 +69,7 @@ unauthenticated (one attempt per session).
 
 | Method | Path | Auth | Notes |
 | --- | --- | --- | --- |
+| POST | `/v1/jobs/<id>/received` | job owner | Discard an opened read result and retain a small receipt |
 | GET | `/health` | — | `{ ok, service, version, devicesOnline }` |
 | POST | `/v1/accounts` | admin | mint an account + API key |
 | GET | `/v1/me` | API key | `{ accountId, name }` |
