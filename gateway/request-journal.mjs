@@ -64,7 +64,7 @@ export function createRequestJournal({directory,now=Date.now,reconcile,memoryOnl
   }
   if(!memoryOnly)fs.mkdirSync(directory,{recursive:true,mode:0o700});
   load();makeRoom();
-  if(index.size>=maxReceipts)return {outcome:'failed',code:'receipt_limit',inputDelivered:false,error:`Backstage is still waiting for earlier results. Check the phone before you try again.`};
+  if(index.size>=maxReceipts)return {outcome:'failed',code:'receipt_limit',inputDelivered:false,requestId:args.requestId,error:'Earlier actions have an unknown outcome. Check the phone before you try again.'};
   const row={fingerprint,startedAt:now()};write(key,row);
   const promise=(async()=>{try{const result=await Promise.resolve().then(action);write(key,{...row,result});return result;}catch(e){const definite=['plan_limit','busy','invalid_request','relay_busy','submission_rejected','device_offline','device_paused','device_not_authorized','device_required','unknown_device','ambiguous_device','device_link_revoked','artifact_incomplete','transfer_prepare_failed','unknown_artifact','integrity_mismatch','access_revoked','assistant_paused','invalid_argument'].includes(e.code);const result={outcome:definite?'failed':'unknown',code:definite?e.code:'input_outcome_unknown',inputDelivered:definite?false:null,requestId:args.requestId,error:definite?e.message:e.code==='tool_failed'&&e.message?`The phone reported: ${e.message.replace(/\.?$/,'.')} Check the current device state before a new write.`:'The write has no final receipt. Check the current device state before a new write.',...(e.jobId?{jobId:e.jobId}:{})};write(key,{...row,result});return result;}finally{running.delete(key);}})();
   running.set(key,{fingerprint,promise});return promise;
