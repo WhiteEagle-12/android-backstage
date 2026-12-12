@@ -14,6 +14,7 @@ public final class WindowDeviceCheck {
         try{
             if(android.os.Looper.myLooper()==null)android.os.Looper.prepareMainLooper();var context=SystemContext.create("com.androidbackstage.app");
             display=new VirtualDisplayHost(context);tools=new AndroidTools(new LocalExecutor(display,new AccessibilityHost(),new InteractionHost(context)),"com.androidbackstage.app","/data/local/tmp/backstage-window-check/config.json");
+            if(java.util.Arrays.asList(argv).contains("--private-screen-off"))tools.setAllowScreenOff(true);
             session=Json.string(call(tools,"android.task_begin",null,Map.of("leaseMinutes",3,"width",1080,"height",1920,"dpi",240)),"sessionId");check(session!=null,"private window session");
             var opened=call(tools,"android.open",session,Map.of("package","com.androidbackstage.qa","activity",".WindowFixture","verify",ParityDeviceCheckCondition.exists("SHOW DIALOG")));
             check("succeeded".equals(opened.get("outcome")),"window fixture ready");

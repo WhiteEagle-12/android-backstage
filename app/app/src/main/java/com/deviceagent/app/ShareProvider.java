@@ -25,7 +25,20 @@ public final class ShareProvider extends ContentProvider {
  @Override public synchronized Bundle call(String method,String argument,Bundle extras){writer();long identity=Binder.clearCallingIdentity();
   try{
    var a=Json.object(argument);Map<String,Object> out;
-   if("create".equals(method)){
+   if("inbox".equals(method)){
+    var uri=Uri.parse(Json.string(a,"path"));
+    var parts=uri.getPathSegments();
+    if(parts.size()!=3||!"inbox".equals(parts.get(0))||!parts.get(1).matches("[a-f0-9]{32}"))throw new IllegalArgumentException("Invalid shared file.");
+    var file=new java.io.File(getContext().getCacheDir(),"inbox/"+parts.get(1));
+    if(file.lastModified()<System.currentTimeMillis()-86400000L){
+     file.delete();
+     throw new java.io.FileNotFoundException("The copy expired. Share the file again.");
+    }
+    try(var in=new java.io.FileInputStream(file)){
+     out=com.deviceagent.tools.FileChunks.readInbox(in.getChannel(),uri.toString(),a);
+     out.put("ok",true);
+    }
+   }else if("create".equals(method)){
     sweep();
     String name=Json.string(a,"name"),mime=Json.string(a,"mimeType");if(name==null||name.isBlank()||name.length()>255||name.contains("/")||name.contains("\\")||mime==null||!mime.matches("[A-Za-z0-9.+_-]+/[A-Za-z0-9.+_-]+"))throw new IllegalArgumentException("Use a file name and MIME type");
     String id=UUID.randomUUID().toString().replace("-","");Path dir=root().resolve(id);Files.createDirectory(dir);long expiry=System.currentTimeMillis()+86400000L;

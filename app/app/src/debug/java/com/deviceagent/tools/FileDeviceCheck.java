@@ -13,6 +13,7 @@ public final class FileDeviceCheck {
         try{
             if(android.os.Looper.myLooper()==null)android.os.Looper.prepareMainLooper();var context=SystemContext.create("com.androidbackstage.app");
             var tools=new AndroidTools(new LocalExecutor(new VirtualDisplayHost(context),new AccessibilityHost(),new InteractionHost(context)),"com.androidbackstage.app","/data/local/tmp/backstage-files-check/config.json");
+            if(java.util.Arrays.asList(args).contains("--private-screen-off"))tools.setAllowScreenOff(true);
             byte[] bytes=new byte[FileChunks.MAX_BYTES*2+197];new Random(207).nextBytes(bytes);Files.write(file,bytes);
             var whole=tools.call("android.pull",Map.of("path",file.toString()));ParityDeviceCheck.check("file_too_large".equals(whole.get("code")),"large file gives chunk instructions without allocating the full result");
             String fileId=null;long offset=0;var received=new java.io.ByteArrayOutputStream();

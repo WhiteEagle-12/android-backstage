@@ -64,6 +64,13 @@ public final class SharedInbox {
         return out;
     }
 
+    public synchronized boolean containsFile(String path) {
+        for (var item : items) if (item.get("files") instanceof List<?> files) {
+            for (var file : files) if (file instanceof Map<?,?> row && path.equals(row.get("path"))) return true;
+        }
+        return false;
+    }
+
     public synchronized boolean remove(String itemId) {
         if (itemId == null || itemId.isBlank()) return false;
         boolean removed = items.removeIf(m -> itemId.equals(m.get("itemId")));

@@ -98,7 +98,7 @@ public final class AgentActivity extends Activity {
         volatile String message = "";
         volatile int revision;
         volatile boolean restartRequested;
-        String server = "", code = "", clientName = "", page = "main", email = "", emailCode = "", password = "", confirmPassword = "", authMode = "login";
+        String server = "", code = "", clientName = "", page = "main", email = "", emailCode = "", password = "", confirmPassword = "", mfaTicket = "", mfaCode = "", authMode = "login";
         boolean emailSent, signupSent, resetSent;
         int tab = TAB_LIVE;
         void done(String text) { message = text; busy = false; revision++; }
@@ -272,7 +272,7 @@ public final class AgentActivity extends Activity {
     void toggleScreenOff(boolean enabled) {
         AgentConfig.setAllowScreenOff(this, enabled);
         config = AgentConfig.load(this);
-        daemon.post("/screen-off-access", Json.mapOf("enabled", enabled), (reply, error) -> {});
+        applyAccessChange("/screen-off-access", enabled);
         renderNow();
     }
 
@@ -286,8 +286,21 @@ public final class AgentActivity extends Activity {
     void toggleAllowShell(boolean enabled) {
         AgentConfig.setAllowShell(this, enabled);
         config = AgentConfig.load(this);
-        daemon.post("/shell-access", Json.mapOf("enabled", enabled), (reply, error) -> {});
+        applyAccessChange("/shell-access", enabled);
         renderNow();
+    }
+
+    private void applyAccessChange(String path, boolean enabled) {
+        if (!config.accessEnabled && !daemonUp) return;
+        daemon.postOrdered(path, Json.mapOf("enabled", enabled), (reply, error) -> {
+            if (error == null && Boolean.TRUE.equals(reply.get("ok")) && Boolean.valueOf(enabled).equals(reply.get("enabled"))) return;
+            if (enabled) {
+                if (path.equals("/shell-access")) AgentConfig.setAllowShell(this, false);
+                else AgentConfig.setAllowScreenOff(this, false);
+            }
+            if (AgentConfig.load(this).accessEnabled) pauseAccess();
+            toast(AppCopy.ACCESS_CHANGE_FAILED);
+        });
     }
 
     int blockedAppsCount() {
@@ -383,7 +396,7 @@ public final class AgentActivity extends Activity {
         boolean shell = shellMode();
         String key = screenKey();
         if (!shell) {
-            int keep = shownKey.equals(key) && !shownShell ? setup.scroll.getScrollY() : 0;
+            int keep = !shownShell && (shownKey.equals(key) || "optional".equals(session.page) && shownKey.startsWith("optional:")) ? setup.scroll.getScrollY() : 0;
             setup.render();
             if (keep > 0) setup.scroll.post(() -> setup.scroll.scrollTo(0, keep));
         }
@@ -1206,6 +1219,15 @@ public final class AgentActivity extends Activity {
 
     // ---- Sign-in and linking ----
 
+    void verifyAuthenticator() {
+        final Session state = session;
+        if (state.busy) return;
+        if (state.mfaCode.length() != 6) { state.message = AppCopy.MFA_BODY; renderNow(); return; }
+        String code = state.mfaCode;
+        state.mfaCode = ""; state.busy = true; state.message = AppCopy.SIGNING_IN;
+        renderNow();
+        PhoneSignIn.verifyAuthenticator(this, state.mfaTicket, code, signInCallback(state));
+    }
     void passwordLogin() {
         if (session.busy) return;
         final Session state = session;
@@ -1275,10 +1297,22 @@ public final class AgentActivity extends Activity {
                 current.upsertLink(result.agentId, result.linkKey); current.save(app);
                 AgentConfig.setAccessEnabled(app, true); state.page = "main"; state.authMode = "login";
                 state.emailSent = false; state.signupSent = false; state.resetSent = false;
-                state.emailCode = ""; state.password = ""; state.confirmPassword = ""; state.done("");
+                state.emailCode = ""; state.password = ""; state.confirmPassword = ""; state.mfaTicket = ""; state.mfaCode = ""; state.done("");
                 ui.post(() -> { if (!isDestroyed()) { config = AgentConfig.load(app); renderNow(); } });
             }
-            public void failed(String message) { state.done(message); ui.post(() -> { if (!isDestroyed()) renderNow(); }); }
+            public void failed(String message) {
+                if (!state.mfaTicket.isEmpty()) { state.mfaTicket = ""; state.mfaCode = ""; state.authMode = "login"; }
+                state.done(message);
+                ui.post(() -> { if (!isDestroyed()) renderNow(); });
+            }
+            public void mfaRequired(String ticket, String message) {
+                boolean retry = !state.mfaTicket.isEmpty();
+                state.emailCode = ""; state.password = ""; state.confirmPassword = "";
+                state.emailSent = false; state.resetSent = false;
+                state.mfaTicket = ticket; state.mfaCode = "";
+                state.done(retry ? message : "");
+                ui.post(() -> { if (!isDestroyed()) renderNow(); });
+            }
         };
     }
     void nativeSignIn(boolean create) {
@@ -1728,7 +1762,7 @@ public final class AgentActivity extends Activity {
     }
     void copyLocalToken() { copy(config.localToken, true); toast(AppCopy.TOKEN_COPIED); }
     void showUsbCommand() {
-        StartScripts.write(this, config);
+        StartScripts.prepare(this);
         String cmd = StartScripts.oneLiner(this);
         showTextWithCopy(AppCopy.ACTION_USB_COMMAND, AppCopy.USB_COMMAND_BODY + "\n\n" + cmd, cmd);
     }

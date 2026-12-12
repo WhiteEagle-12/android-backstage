@@ -386,7 +386,7 @@ public final class ControlServer {
                 Map<String, Object> added = tools.inbox().add(
                         Json.string(body, "text"), Json.string(body, "subject"),
                         Json.string(body, "mimeType"), Json.string(body, "sourceApp"), files);
-                tools.emitEvent(Json.mapOf("type", "share_received", "payload", added));
+                tools.emitEvent(Json.mapOf("type", "share_received", "payload", Map.of()));
                 writeJson(sock, 200, Json.stringify(Json.mapOf("ok", true, "item", added)), session, false);
                 return false;
             }

@@ -68,6 +68,10 @@ public final class EventWatch {
         Map<String, Object> rules = config == null ? null : config.eventRules;
         if (rules == null || rules.isEmpty() || Boolean.FALSE.equals(rules.get("enabled"))) return;
         checkBattery(rules);
+        if (!config.allowScreenOff) {
+            var state = interaction.handle("screen_state", Map.of());
+            if (!Boolean.TRUE.equals(state.get("screenOn")) || !Boolean.FALSE.equals(state.get("locked"))) return;
+        }
         checkNotifications(rules);
     }
 
@@ -107,9 +111,8 @@ public final class EventWatch {
             String key = pkg + ":" + n.get("postTime") + ":" + title;
             currentKeys.add(key);
             if (seenNotifications.add(key)) {
-                emit.accept(Json.mapOf("type", "notification_received", "payload", Json.mapOf(
-                        "package", pkg, "title", title, "text", text,
-                        "notificationId", n.get("notificationId"), "postTime", n.get("postTime"))));
+                // An alert travels outside the encrypted tool channel. Fetch details with notification.list.
+                emit.accept(Json.mapOf("type", "notification_received", "payload", Map.of()));
             }
         }
         seenNotifications.retainAll(currentKeys);

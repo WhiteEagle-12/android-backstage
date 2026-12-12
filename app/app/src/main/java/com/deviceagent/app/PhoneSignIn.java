@@ -13,7 +13,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Native passkey UI; enrollment codes stay between the app and the server. */
 final class PhoneSignIn {
-    interface Callback { void ready(RelayLinker.Result result); void failed(String message); }
+    interface Callback { void ready(RelayLinker.Result result); void failed(String message); default void mfaRequired(String ticket,String message){ failed(message); } }
     private static final String BASE = SetupRules.DEFAULT_RELAY + "/work/native";
     private static android.content.SharedPreferences preferences(Context c) {return c.getSharedPreferences("backstage-sign-in",Context.MODE_PRIVATE);}
     static boolean pending(Context c) {return preferences(c).contains("ticket");}
@@ -52,7 +52,8 @@ final class PhoneSignIn {
     }
     /** Standard email + password login. */
     static void passwordLogin(Context context, String email, String password, Callback callback) {
-        verified(context, "/login", Json.mapOf("email", email, "password", password), callback);
+        Map<String,Object> body=Json.mapOf("email", email, "password", password);
+        verified(context, "/login", body, callback);
     }
     /** Forgot password step 1: request a 6-digit reset OTP. */
     static void passwordResetStart(Context context, String email, Sent callback) {
@@ -65,7 +66,8 @@ final class PhoneSignIn {
     }
     /** Forgot password step 2: verify reset OTP, set new password, and enroll this phone. */
     static void passwordResetVerify(Context context, String email, String code, String newPassword, Callback callback) {
-        verified(context, "/password/reset/verify", Json.mapOf("email", email, "code", code, "password", newPassword), callback);
+        Map<String,Object> body=Json.mapOf("email", email, "code", code, "password", newPassword);
+        verified(context, "/password/reset/verify", body, callback);
     }
     /** Email a sign-in code. A new address creates an account. */
     static void emailStart(Context context,String email,Sent callback) {
@@ -77,7 +79,11 @@ final class PhoneSignIn {
         },"backstage-email").start();
     }
     static void emailVerify(Context context,String email,String code,Callback callback) {
-        verified(context,"/email/verify",Json.mapOf("email",email,"code",code),callback);
+        Map<String,Object> body=Json.mapOf("email",email,"code",code);
+        verified(context,"/email/verify",body,callback);
+    }
+    static void verifyAuthenticator(Context context, String ticket, String code, Callback callback) {
+        verified(context, "/mfa", Json.mapOf("mfaTicket", ticket, "mfaCode", code), callback);
     }
     static void recovery(Context context,String code,Callback callback) {
         verified(context,"/recovery",Json.mapOf("code",code),callback);
@@ -90,7 +96,18 @@ final class PhoneSignIn {
                 Map<String,Object> enrollment=post(path,body);
                 preferences(app).edit().putString("code",Json.string(enrollment,"code")).putString("ticket",Json.string(enrollment,"ticket")).putBoolean("linked",false).commit();
                 enroll(app,callback);
-            } catch(SimpleHttp.HttpException e){callback.failed(message(e,"That did not work. Try again."));}
+            } catch(SimpleHttp.HttpException e){
+                if (e.status == 401) {
+                    try {
+                        var error = Json.object(e.body);
+                        if (Boolean.TRUE.equals(error.get("mfaRequired")) && error.get("mfaTicket") instanceof String ticket && !ticket.isBlank()) {
+                            callback.mfaRequired(ticket, Json.string(error, "message"));
+                            return;
+                        }
+                    } catch (IllegalArgumentException ignored) { /* Show the sign-in error below. */ }
+                }
+                callback.failed(message(e,"That did not work. Try again."));
+            }
             catch(Exception e){callback.failed("Could not reach Backstage. Check your internet connection and try again.");}
         },"backstage-verify").start();
     }

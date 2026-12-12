@@ -8,6 +8,7 @@ public final class IntentDeviceCheck {
   try{
    if(android.os.Looper.myLooper()==null)android.os.Looper.prepareMainLooper();var context=SystemContext.create("com.androidbackstage.app");display=new VirtualDisplayHost(context);
    tools=new AndroidTools(new LocalExecutor(display,new AccessibilityHost(),new InteractionHost(context)),"com.androidbackstage.app","/data/local/tmp/backstage-intent-check/config.json");
+   if(java.util.Arrays.asList(argv).contains("--private-screen-off"))tools.setAllowScreenOff(true);
    session=Json.string(ParityDeviceCheck.call(tools,"android.task_begin",null,Map.of("leaseMinutes",3)),"sessionId");
    String text="Intent café 日本語 🙂; $(echo not-a-command)";
    var result=ParityDeviceCheck.call(tools,"android.open",session,Map.of("intent",Map.of("action","android.intent.action.SEND","package",ParityDeviceCheck.FIXTURE,"activity",".ParityFixture","mimeType","text/plain","extras",List.of(Map.of("name","android.intent.extra.TEXT","type","string","value",text))),"image","only"));

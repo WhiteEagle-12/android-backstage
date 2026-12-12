@@ -179,7 +179,6 @@ public final class WifiTrust {
             out.put("mac", WifiTrustRules.signTrustedBssids(trusted, localToken));
             Path tmp = dir.resolve("wifi-trust.json.tmp");
             Files.write(tmp, Json.stringify(out).getBytes(StandardCharsets.UTF_8));
-            tmp.toFile().setReadable(true, false);
             Files.move(tmp, dir.resolve("wifi-trust.json"), StandardCopyOption.REPLACE_EXISTING);
         } catch (Exception e) {
             DaemonLog.print("could not publish wifi trust: " + e.getMessage());

@@ -7,7 +7,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.TreeSet;
-import java.util.concurrent.CopyOnWriteArraySet;
 
 /**
  * On-device privacy fence enforced by the daemon itself. Blocked packages are
@@ -18,19 +17,21 @@ public final class PrivacyFence {
     private static volatile PrivacyFence active;
     private final DaemonConfig config;
     private final String selfPackage;
-    private final Set<String> blocked = new CopyOnWriteArraySet<>();
+    private volatile Set<String> blocked;
 
     public PrivacyFence(DaemonConfig config) {
         this.config = config;
         String pkg = config != null && config.packageName != null && !config.packageName.isBlank()
                 ? config.packageName.trim() : com.deviceagent.app.BuildInfo.DEFAULT_PACKAGE;
         this.selfPackage = normalize(pkg);
+        Set<String> initial = new TreeSet<>();
         if (config != null && config.blockedPackages != null) {
             for (String p : config.blockedPackages) {
                 String clean = normalize(p);
-                if (!clean.isEmpty() && !clean.equals(this.selfPackage)) blocked.add(clean);
+                if (!clean.isEmpty() && !clean.equals(this.selfPackage)) initial.add(clean);
             }
         }
+        blocked = Set.copyOf(initial);
         active = this;
     }
 
@@ -92,12 +93,16 @@ public final class PrivacyFence {
                 }
             }
         }
-        blocked.clear();
-        blocked.addAll(next);
+        next.remove(selfPackage);
         if (config != null) {
-            config.blockedPackages = new ArrayList<>(next);
-            config.save();
+            synchronized (config) {
+                List<String> previous = config.blockedPackages;
+                config.blockedPackages = new ArrayList<>(next);
+                try { config.save(); }
+                catch (IOException e) { config.blockedPackages = previous; throw e; }
+            }
         }
+        blocked = Set.copyOf(next);
         return list();
     }
 

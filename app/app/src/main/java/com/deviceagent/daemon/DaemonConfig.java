@@ -34,7 +34,7 @@ public final class DaemonConfig {
     /** Opt-in: allow raw android.shell commands on this device (bypasses blocked apps). */
     public boolean allowShell = false;
     /** Opt-in: allow agent tasks to run while the phone's physical screen is off or locked. */
-    public boolean allowScreenOff = false;
+    public volatile boolean allowScreenOff = false;
     /** Absolute path of the json file this was loaded from (or will be written to). */
     public String configPath = DEFAULT_PATH;
     /** Linked agents: {@code [{agentId, linkKey, lastCallCounter, resultCounter}]}. */

@@ -129,7 +129,7 @@ public final class DeviceNode {
                 "sdk", identity.get("sdk"),
                 "agentVersion", agentVersion,
                 "capabilities", Json.mapOf(
-                        "shell", true, "install_packages", true, "input_injection", true,
+                        "shell", tools.allowShell(), "install_packages", true, "input_injection", true,
                         "screenshots", true, "logcat", true, "intents", true, "clipboard", true,
                         "notifications", true, "settings", true, "virtual_display", true, "root", false),
                 "lanAddresses", lan,

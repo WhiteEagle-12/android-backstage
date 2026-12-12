@@ -115,6 +115,7 @@ public final class InteractionHost {
                 Boolean frozen=SystemBinders.isProcessFrozen(Json.string(args,"process"));
                 return frozen==null?Json.mapOf("ok",false):Json.mapOf("ok",true,"frozen",frozen);
             }
+            if(op.equals("inbox_file"))return ShareHost.callProvider(context.getPackageName()+".shares","inbox",args);
             if(op.equals("personal"))return PersonalHost.handle(shellContext(),args);
             if(op.equals("tap"))return tap(args);
             if(op.equals("activity_process")){var component=android.content.ComponentName.unflattenFromString(Json.string(args,"component"));if(component==null)throw new IllegalArgumentException("Invalid activity");var info=shellContext().getPackageManager().getActivityInfo(component,0);return Json.mapOf("ok",true,"process",info.processName);}
@@ -131,8 +132,9 @@ public final class InteractionHost {
                 var pm=shell.getSystemService(android.os.PowerManager.class);
                 var km=shell.getSystemService(android.app.KeyguardManager.class);
                 var d0=dm==null?null:dm.getDisplay(0);
-                boolean screenOn=(d0==null||d0.getState()==android.view.Display.STATE_ON)&&(pm==null||pm.isInteractive());
-                boolean locked=km!=null&&km.isDeviceLocked();
+                if(d0==null||pm==null||km==null)return Json.mapOf("ok",false);
+                boolean screenOn=d0.getState()==android.view.Display.STATE_ON&&pm.isInteractive();
+                boolean locked=km.isDeviceLocked();
                 return Json.mapOf("ok",true,"screenOn",screenOn,"locked",locked);
             }
             if(op.equals("screen_capture"))return screenCapture(args);
@@ -488,6 +490,14 @@ public final class InteractionHost {
         if(write)manager.setPrimaryClip(android.content.ClipData.newPlainText("",Json.string(args,"text")));
         var clip=manager.getPrimaryClip();List<String> items=new ArrayList<>();
         if(clipboardLocked(shell)){var result=clipboardLockedResult();if(write)result.put("inputDelivered",true);return result;}
+        if(!write && clip!=null){
+            var extras=clip.getDescription().getExtras();
+            if(extras!=null && extras.getBoolean("android.content.extra.IS_SENSITIVE",false)){
+                return Json.mapOf("ok",false,"inputDelivered",false,"code","sensitive_clipboard",
+                        "error",
+                        "The clipboard contains sensitive text. Ask the user to enter it on the phone.");
+            }
+        }
         if(clip!=null)for(int i=0;i<clip.getItemCount();i++){CharSequence text=clip.getItemAt(i).getText();if(text!=null)items.add(text.toString());}
         if(write){boolean matched=items.size()==1&&items.get(0).equals(args.get("text"));return Json.mapOf("ok",matched,"inputDelivered",true,"verification",Map.of("status",matched?"verified":"failed"));}
         return Json.mapOf("ok",true,"empty",clip==null,"text",String.join("\n",items),"textItems",items,"hasOtherContent",clip!=null&&items.size()!=clip.getItemCount());

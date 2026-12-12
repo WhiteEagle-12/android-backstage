@@ -19,6 +19,22 @@ import java.util.function.LongSupplier;
  public TaskResources(Path root,String pkg,BiFunction<String,Map<String,Object>,Map<String,Object>> call){this(root,call,System::currentTimeMillis);}
  public TaskResources(Path root,BiFunction<String,Map<String,Object>,Map<String,Object>> call,LongSupplier clock){this.root=root;this.call=call;this.clock=clock;}
  private Path directory(String id){if(id==null||!id.matches("session_[a-f0-9]{32}"))throw new IllegalArgumentException("Use sessionId from task_begin");return root.resolve(id);}
+ Path newRecording(String id){
+  return directory(id).resolve("files").resolve("rec-"+UUID.randomUUID()+".mp4");
+ }
+ /** Only the active session can read its own recordings. All other daemon files remain private. */
+ boolean permitsRecording(String name,String owner){
+  Path file=Paths.get(name);
+  if(!file.startsWith(root))return false;
+  Path relative=root.relativize(file);
+  if(relative.getNameCount()!=3)return false;
+  String id=relative.getName(0).toString();
+  if(!id.matches("session_[a-f0-9]{32}")||!relative.getName(1).toString().equals("files")
+      ||!relative.getFileName().toString().matches("rec-[a-f0-9-]{36}[.]mp4")
+      ||!directory(id).resolve("files").resolve(relative.getFileName()).equals(file))return false;
+  use(id,owner,null,false);
+  return true;
+ }
  private Map<String,Object> read(String id){
   Map<String,Object> cached=stateCache.get(id);
   if(cached!=null)return cached;

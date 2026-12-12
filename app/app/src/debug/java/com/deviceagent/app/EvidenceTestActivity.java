@@ -14,6 +14,18 @@ public final class EvidenceTestActivity extends android.app.Activity {
   android.widget.TextView instructions=new android.widget.TextView(this);instructions.setText("Tap Stop to pause");layout.addView(instructions);
   android.widget.Button popup=new android.widget.Button(this);popup.setText("Open stop popup");layout.addView(popup);
   popup.setOnClickListener(v->new android.app.AlertDialog.Builder(this).setTitle("Shuttle stop").setMessage("Stop 7").setPositiveButton("Stop",(dialog,which)->status.setText("Stopped")).show());
+  android.widget.Button stage=new android.widget.Button(this);stage.setText("Prepare inbox file");layout.addView(stage);
+  stage.setOnClickListener(v->{
+   try{
+    var dir=getCacheDir().toPath().resolve("inbox");
+    java.nio.file.Files.createDirectories(dir);
+    byte[] data=new byte[240*1024+15];
+    System.arraycopy("private fixture".getBytes(java.nio.charset.StandardCharsets.UTF_8),0,data,240*1024,15);
+    java.nio.file.Files.write(dir.resolve("0123456789abcdef0123456789abcdef"),data);
+    if("com.androidbackstage.launchcheck".equals(getPackageName()))StartScripts.prepare(this);
+    status.setText("File ready");
+   }catch(java.io.IOException e){status.setText("File error");}
+  });
   setContentView(layout);
  }
 }

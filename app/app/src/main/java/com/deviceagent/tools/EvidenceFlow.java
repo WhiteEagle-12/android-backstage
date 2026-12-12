@@ -294,9 +294,9 @@ public final class EvidenceFlow {
             var matches=ObservationCondition.pick(selector,controls);
             if(matches.isEmpty()){
                 var near=ObservationCondition.closest(selector,controls);
-                throw new InputNotSentException("target_not_found",near.isEmpty()?"No control matches this selector. Choose one from this observation.":"No control matches this selector. Closest labels: "+String.join(", ",near.stream().map(l->"\""+l+"\"").toList())+".",near.isEmpty()?Map.of("observation",view):Map.of("observation",view,"closest",near));
+                throw new InputNotSentException("target_not_found",near.isEmpty()?"No control matches this selector. Choose one from this observation.":"No control matches this selector. Closest labels: "+String.join(", ",near.stream().map(l->"\""+l+"\"").collect(java.util.stream.Collectors.toList()))+".",near.isEmpty()?Map.of("observation",view):Map.of("observation",view,"closest",near));
             }
-            if(matches.size()>1)throw new InputNotSentException("ambiguous_target","Several controls match this selector. Add role, context or resourceId.",Map.of("observation",view,"matches",matches.stream().limit(5).map(c->c.get("id")).toList()));
+            if(matches.size()>1)throw new InputNotSentException("ambiguous_target","Several controls match this selector. Add role, context or resourceId.",Map.of("observation",view,"matches",matches.stream().limit(5).map(c->c.get("id")).collect(java.util.stream.Collectors.toList())));
             args.put("target",matches.get(0).get("id"));args.put("observation",view.get("observation"));
         }else if(!args.containsKey("target")&&operation.equals("scroll")){
             // No container named: use the largest scrollable area the display shows.

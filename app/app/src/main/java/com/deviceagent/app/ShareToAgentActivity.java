@@ -47,85 +47,73 @@ public final class ShareToAgentActivity extends Activity {
             if (list != null) uris.addAll(list);
         }
 
-        final android.content.Context appCtx = getApplicationContext();
         new Thread(() -> {
+            List<Map<String,Object>> files = new ArrayList<>();
+            String message = AppCopy.SHARE_FAILED_TOAST;
             try {
-                List<Map<String, Object>> files = copyUris(appCtx, uris, mime);
-                AgentConfig cfg = AgentConfig.load(appCtx);
-                int port = cfg.daemonPort > 0 ? cfg.daemonPort : 18422;
-                Map<String, Object> body = new LinkedHashMap<>();
+                if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return;
+                if ((text == null || text.isBlank()) && (subject == null || subject.isBlank()) && uris.isEmpty()) return;
+                AgentConfig cfg = AgentConfig.load(this);
+                if (cfg.localToken.isBlank() || ConnectionRecovery.verifiedHealth(cfg.daemonPort, cfg.localToken, 2500) == null) return;
+                for (Uri uri : uris) files.add(stage(uri, mime));
+                Map<String,Object> body = new LinkedHashMap<>();
                 body.put("mimeType", mime);
                 if (text != null && !text.isBlank()) body.put("text", text);
                 if (subject != null && !subject.isBlank()) body.put("subject", subject);
                 if (referrer != null && !referrer.isBlank()) body.put("sourceApp", referrer);
                 if (!files.isEmpty()) body.put("files", files);
-                SimpleHttp.postJsonOnce("http://127.0.0.1:" + port + "/inbox", Json.stringify(body), 5_000, cfg.localToken);
-                runOnUiThread(() -> Toast.makeText(appCtx, AppCopy.SHARED_TOAST, Toast.LENGTH_SHORT).show());
+                String payload = Json.stringify(body);
+                String auth = com.deviceagent.crypto.LocalAuth.requestHeader(cfg.localToken,"POST","/inbox",payload);
+                String raw = SimpleHttp.requestOnceWithHeaders("POST","http://127.0.0.1:" + cfg.daemonPort + "/inbox",
+                        payload,5000,Map.of("X-Backstage-Auth",auth));
+                if (!Boolean.TRUE.equals(Json.object(raw).get("ok"))) throw new java.io.IOException();
+                message = AppCopy.SHARED_TOAST;
             } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(appCtx, AppCopy.SHARE_FAILED_TOAST, Toast.LENGTH_LONG).show());
+                for (var file : files) new File(getCacheDir(), "inbox/" + Uri.parse((String)file.get("path")).getPathSegments().get(1)).delete();
+                if (e instanceof java.io.EOFException) message = AppCopy.SHARE_TOO_LARGE;
+            } finally {
+                // The sender grants URI access only while the activity remains alive.
+                String feedback = message;
+                runOnUiThread(() -> {
+                    Toast.makeText(this, feedback, Toast.LENGTH_LONG).show();
+                    finish();
+                });
             }
         }, "backstage-share-inbox").start();
-        finish();
     }
 
-    private static List<Map<String, Object>> copyUris(android.content.Context ctx, List<Uri> uris, String fallbackMime) {
-        List<Map<String, Object>> out = new ArrayList<>();
-        if (uris.isEmpty()) return out;
-        // Stage shared copies in app-private cache (0700/0600) — never world-readable external storage.
-        File dir = new File(ctx.getCacheDir(), "inbox");
-        dir.mkdirs();
-        dir.setReadable(false, false);
-        dir.setWritable(false, false);
-        dir.setExecutable(false, false);
-        dir.setReadable(true, true);
-        dir.setWritable(true, true);
-        dir.setExecutable(true, true);
-        // Clean up shared files older than 24 hours.
-        long cutoff = System.currentTimeMillis() - 86_400_000L;
+    private Map<String,Object> stage(Uri uri, String fallbackMime) throws java.io.IOException {
+        if (uri == null || !"content".equals(uri.getScheme()) || uri.getAuthority() == null) throw new java.io.IOException();
+        String authority = uri.getAuthority().substring(uri.getAuthority().lastIndexOf('@')+1);
+        if (authority.equals(getPackageName()) || authority.startsWith(getPackageName()+".")) throw new java.io.IOException();
+        File dir = new File(getCacheDir(), "inbox");
+        if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException();
         File[] existing = dir.listFiles();
-        if (existing != null) {
-            for (File old : existing) {
-                if (old.isFile() && old.lastModified() < cutoff) old.delete();
-            }
+        if (existing != null) for (File old : existing) {
+            if (old.isFile() && old.lastModified() < System.currentTimeMillis()-86_400_000L) old.delete();
         }
-        String ownPkg = ctx.getPackageName();
-        for (Uri uri : uris) {
-            if (uri == null) continue;
-            // Reject file:// and Backstage's own content authorities so no app can trick Backstage into exfiltrating its private files.
-            String scheme = uri.getScheme();
-            if (!"content".equalsIgnoreCase(scheme)) continue;
-            String authority = uri.getAuthority();
-            if (authority != null && ownPkg != null && (authority.equals(ownPkg) || authority.startsWith(ownPkg + "."))) continue;
-            String name = displayName(ctx, uri);
-            String mime = ctx.getContentResolver().getType(uri);
-            if (mime == null || mime.isBlank()) mime = fallbackMime;
-            String safeName = UUID.randomUUID().toString().substring(0, 8) + "-" + name.replaceAll("[^A-Za-z0-9._-]", "_");
-            File dest = new File(dir, safeName);
-            long total = 0;
-            try (InputStream in = ctx.getContentResolver().openInputStream(uri);
-                 FileOutputStream fos = new FileOutputStream(dest)) {
-                if (in == null) continue;
-                byte[] buf = new byte[16 * 1024];
-                int r;
-                while ((r = in.read(buf)) >= 0) {
-                    total += r;
-                    if (total > MAX_FILE_BYTES) {
-                        dest.delete();
-                        total = -1;
-                        break;
-                    }
-                    fos.write(buf, 0, r);
-                }
-            } catch (Exception ignored) {
-                dest.delete();
-                continue;
+        String name = displayName(this,uri);
+        String mime = getContentResolver().getType(uri);
+        String id = UUID.randomUUID().toString().replace("-","");
+        File dest = new File(dir,id);
+        long total = 0;
+        try (InputStream in=getContentResolver().openInputStream(uri); FileOutputStream out=new FileOutputStream(dest)) {
+            if (in == null) throw new java.io.IOException();
+            byte[] buffer = new byte[16*1024];
+            int n;
+            while ((n=in.read(buffer)) != -1) {
+                total += n;
+                if (total > MAX_FILE_BYTES) throw new java.io.EOFException();
+                out.write(buffer,0,n);
             }
-            if (total < 0) continue;
-            dest.setReadable(false, false);
-            dest.setReadable(true, true);
-            out.add(Json.mapOf("name", name, "mimeType", mime, "path", dest.getAbsolutePath(), "size", total));
+        } catch (Exception e) {
+            dest.delete();
+            throw e;
         }
-        return out;
+        String safeName=name.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safeName.equals(".") || safeName.equals("..")) safeName="shared-file";
+        String path="content://"+getPackageName()+".shares/inbox/"+id+"/"+safeName;
+        return Json.mapOf("name",name,"mimeType",mime==null?fallbackMime:mime,"path",path,"size",total);
     }
 
     private static String displayName(android.content.Context ctx, Uri uri) {

@@ -31,6 +31,7 @@ public final class SemanticDeviceCheck {
         try {
             if(Looper.myLooper()==null)Looper.prepareMainLooper();var context=SystemContext.create(fixture);display=new VirtualDisplayHost(context);
             tools=new AndroidTools(new LocalExecutor(display,new AccessibilityHost(),new InteractionHost(context)),fixture,"/data/local/tmp/backstage-semantic-check/config.json");
+            if(java.util.Arrays.asList(args).contains("--private-screen-off"))tools.setAllowScreenOff(true);
             var begin=call("android.task_begin",Map.of("leaseMinutes",10));session=(String)begin.get("sessionId");
             check(session!=null&&((Number)begin.get("display")).intValue()>0,"private test session");
             var opened=call("android.open",Map.of("package",fixture,"activity","com.deviceagent.app.SemanticTestActivity","verify",verify("Ready")));

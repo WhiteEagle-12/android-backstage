@@ -372,7 +372,18 @@ public final class AndroidTools {
                         default -> throw new IllegalArgumentException("Unknown task operation");
                     };
                     case "android.file" -> switch(Json.string(args,"operation")){
-                        case "pull" -> device.pull(Json.string(args,"path"),args.get("offset") instanceof Number n?n.longValue():null,args.get("length") instanceof Number n?n.intValue():null,Json.string(args,"fileId"));
+                        case "pull" -> {
+                            String path=Json.string(args,"path"), fileId=Json.string(args,"fileId");
+                            Long offset=args.get("offset") instanceof Number n?n.longValue():null;
+                            Integer length=args.get("length") instanceof Number n?n.intValue():null;
+                            if(path.startsWith("content://"+selfPackage+".shares/inbox/")){
+                                if(!inbox.containsFile(path))throw new InputNotSentException("file_unavailable","This item is no longer in the inbox.");
+                                yield device.interaction("inbox_file",args);
+                            }
+                            yield tasks().permitsRecording(path,owner)
+                                    ? FileChunks.read(path,offset,length,fileId,true)
+                                    : device.pull(path,offset,length,fileId);
+                        }
                         case "push" -> push(Json.string(args,"local"),Json.string(args,"remote"));
                         case "fetch" -> fetch(Json.string(args,"url"),Json.string(args,"remote"),Json.string(args,"fileKey"),Json.string(args,"sha256"));
                         default -> throw new IllegalArgumentException("Unknown file operation");
@@ -497,6 +508,7 @@ public final class AndroidTools {
             requireDisplayAllowed(display);
             Map<String,Object> req=new LinkedHashMap<>();
             req.put("displayId",display);
+            req.put("path",tasks().newRecording(Json.string(args,"sessionId")).toString());
             if(args.get("maxSeconds") instanceof Number n)req.put("maxSeconds",n.intValue());
             if(args.get("fps") instanceof Number n)req.put("fps",n.intValue());
             if(args.get("scale") instanceof Number n)req.put("scale",n.floatValue());
@@ -569,14 +581,24 @@ public final class AndroidTools {
             if(args.get("enabled") instanceof Boolean b)next.put("enabled",b);else next.put("enabled",true);
             if(args.get("notificationPackages") instanceof List<?> pkgs){
                 List<String> clean=new ArrayList<>();
-                for(Object p:pkgs)if(p instanceof String s&&!s.isBlank()&&!privacyFence.isBlocked(s))clean.add(s.trim());
+                for(Object p:pkgs)if(p instanceof String s&&!s.isBlank()){
+                    privacyFence.requireAllowed(s.trim());
+                    clean.add(s.trim());
+                }
                 next.put("notificationPackages",clean);
             }
             if(args.get("senderContains") instanceof String s&&!s.isBlank())next.put("senderContains",s.trim());
             if(args.get("textContains") instanceof String s&&!s.isBlank())next.put("textContains",s.trim());
             if(args.get("batteryBelow") instanceof Number n)next.put("batteryBelow",Math.max(5,Math.min(95,n.intValue())));
-            daemonConfig.eventRules=next;
-            try{daemonConfig.save();}catch(Exception e){return Json.mapOf("ok",false,"code","save_failed","error",e.getMessage());}
+            synchronized(daemonConfig){
+                var before=daemonConfig.eventRules;
+                daemonConfig.eventRules=next;
+                try{daemonConfig.save();}
+                catch(java.io.IOException e){
+                    daemonConfig.eventRules=before;
+                    return Json.mapOf("ok",false,"code","save_failed","error","Backstage could not save the rules. Try again.");
+                }
+            }
             Runnable hook=eventRulesChanged;if(hook!=null)try{hook.run();}catch(RuntimeException ignored){}
             return Json.mapOf("ok",true,"rules",next);
         }
@@ -743,7 +765,7 @@ public final class AndroidTools {
         status.put("serial", lines.length > 3 ? lines[3].trim() : "");
         if (lastSelfUpdate != null) status.put("lastSelfUpdate", lastSelfUpdate);
         status.put("capabilities", Json.mapOf(
-                "shell", true, "install_packages", true, "input_injection", true,
+                "shell", allowShell, "install_packages", true, "input_injection", true,
                 "screenshots", true, "logcat", true, "intents", true, "clipboard", true,
                 "notifications", true, "settings", true, "virtual_display", true, "root", false,
                 "arbitrary_app_data", false, "powered_off", false));
@@ -765,40 +787,52 @@ public final class AndroidTools {
         return allowShell;
     }
 
-    public synchronized boolean setAllowShell(boolean enabled) {
-        this.allowShell = enabled;
+    public synchronized boolean setAllowShell(boolean enabled) throws java.io.IOException {
+        if (!enabled) allowShell = false;
         if (daemonConfig != null) {
-            daemonConfig.allowShell = enabled;
-            try { daemonConfig.save(); } catch (Exception ignored) {}
+            synchronized (daemonConfig) {
+                daemonConfig.allowShell = enabled;
+                try { daemonConfig.save(); }
+                catch (java.io.IOException e) { daemonConfig.allowShell = allowShell; throw e; }
+            }
         }
-        return this.allowShell;
+        allowShell = enabled;
+        return enabled;
     }
 
     public boolean allowScreenOff() {
         return allowScreenOff;
     }
 
-    public synchronized boolean setAllowScreenOff(boolean enabled) {
-        this.allowScreenOff = enabled;
+    public synchronized boolean setAllowScreenOff(boolean enabled) throws java.io.IOException {
+        if (!enabled) allowScreenOff = false;
         if (daemonConfig != null) {
-            daemonConfig.allowScreenOff = enabled;
-            try { daemonConfig.save(); } catch (Exception ignored) {}
+            synchronized (daemonConfig) {
+                daemonConfig.allowScreenOff = enabled;
+                try { daemonConfig.save(); }
+                catch (java.io.IOException e) { daemonConfig.allowScreenOff = allowScreenOff; throw e; }
+            }
         }
-        return this.allowScreenOff;
+        allowScreenOff = enabled;
+        return enabled;
     }
 
     private void requireScreenAllowed(String name, Map<String, Object> args) {
         if (allowScreenOff) return;
         if ("android.devices".equals(name) || "android.maintenance".equals(name)) return;
-        if ("android.task".equals(name) && Set.of("list", "finish").contains(args.get("operation"))) return;
+        if ("android.task".equals(name) && Set.of("list", "finish", "record_stop").contains(args.get("operation"))) return;
         if ("android.events".equals(name) && "rules".equals(args.get("operation"))) return;
         Map<String, Object> state;
         try {
             state = device.interaction("screen_state", Map.of());
-        } catch (RuntimeException ignored) {
-            return;
+        } catch (RuntimeException unavailable) {
+            state = null;
         }
-        if (state == null || !Boolean.TRUE.equals(state.get("ok"))) return;
+        if (state == null || !Boolean.TRUE.equals(state.get("ok"))
+                || !(state.get("screenOn") instanceof Boolean) || !(state.get("locked") instanceof Boolean)) {
+            throw new InputNotSentException("screen_state_unavailable",
+                    "Backstage could not check if the phone is unlocked. Check the phone and try again.");
+        }
         if (Boolean.FALSE.equals(state.get("screenOn")) || Boolean.TRUE.equals(state.get("locked"))) {
             throw new InputNotSentException("screen_off_blocked",
                     "Phone screen is off or locked. Unlock your phone, or turn on 'Work while screen is off' in Backstage Settings.");

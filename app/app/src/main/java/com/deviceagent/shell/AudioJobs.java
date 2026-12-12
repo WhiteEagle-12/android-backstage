@@ -45,6 +45,7 @@ final class AudioJobs {
         for (Job active : jobs.values()) if (active.uid == uid && active(active))
             return Json.mapOf("ok",false,"inputDelivered",false,"code","audio_busy","error","An audio route is already active for this app. Stop it before starting another.");
         Path path = Paths.get(Json.string(args,"path")).toAbsolutePath();
+        com.deviceagent.tools.FileChunks.requireSafePath(path.toString());
         boolean injection = op.equals("inject");
         FileChannel file = injection ? FileChannel.open(path, StandardOpenOption.READ)
                 : FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);

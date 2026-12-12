@@ -19,6 +19,7 @@ final class ShareHost {
   try{
    for(Object raw:(List<?>)args.getOrDefault("files",List.of())){
     ActionDeadline.check();var row=PrimitiveArguments.map(raw);Path source=Paths.get(Json.string(row,"path"));
+    FileChunks.requireSafePath(source.toString());
     if(!Files.isRegularFile(source))throw new IllegalArgumentException("Choose a regular file to share");
     var digest=java.security.MessageDigest.getInstance("SHA-256");try(var in=Files.newInputStream(source)){byte[] bytes=new byte[65536];int n;while((n=in.read(bytes))!=-1){ActionDeadline.check();digest.update(bytes,0,n);}}
     StringBuilder hash=new StringBuilder();for(byte b:digest.digest())hash.append(String.format(java.util.Locale.ROOT,"%02x",b));

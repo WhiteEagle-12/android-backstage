@@ -107,7 +107,7 @@ public final class AppCopy {
     public static final String EMPTY_TIMELINE = "No recent activity";
     public static final String TIMELINE_CLEARED = "Timeline cleared.";
 
-    public static final String BLOCKED_DESC = "Agents cannot open these apps, see their screen, or read their notifications.";
+    public static final String BLOCKED_DESC = "Backstage blocks direct access to these apps and their notifications. Other apps and the clipboard can still show shared content. Command-line access can bypass these blocks.";
     public static final String EMPTY_BLOCKED = "No blocked apps";
     public static final String ACTION_MANAGE_BLOCKED = "Choose blocked apps";
     public static final String DIALOG_BLOCKED_TITLE = "Blocked apps";
@@ -115,7 +115,7 @@ public final class AppCopy {
     public static final String BLOCKED_SAVED = "Blocked apps updated.";
     public static final String BLOCKED_SAVE_FAILED = "Could not update blocked apps.";
 
-    public static final String SHARED_DESC = "Share links, photos, or files to Backstage from any app.";
+    public static final String SHARED_DESC = "Use the Share menu to send items to Backstage. Linked assistants can read them.";
     public static final String EMPTY_SHARED = "Nothing shared yet";
 
     // Assistants tab
@@ -180,26 +180,26 @@ public final class AppCopy {
     public static final String SUB_STAY_ONLINE_OFF_WIFI = "Optional. Keeps agents connected off Wi-Fi by leaving USB debugging on while active.";
     public static final String ACTION_ALLOW_SCREEN_OFF = "Work while screen is off";
     public static final String SUB_ALLOW_SCREEN_OFF = "Optional. Lets agents run tasks on the hidden virtual display while your phone is locked.";
-    public static final String ALLOW_SCREEN_OFF_BODY = "By default, agents can only act while your phone is unlocked.\n\nTurn this on to let agents run apps on the hidden virtual display while your phone’s screen is off or in your pocket. Your real screen stays black and locked, and Blocked apps still apply.";
+    public static final String ALLOW_SCREEN_OFF_BODY = "Allow agents to work while the phone is locked or the screen is off. Some apps still require you to unlock the phone.";
     public static final String ACTION_ALLOW_SHELL = "Allow command-line access";
-    public static final String SUB_ALLOW_SHELL = "Optional, for developers. Lets coding agents run system commands and bypass Blocked apps.";
+    public static final String SUB_ALLOW_SHELL = "System commands can bypass Blocked apps.";
     public static final String ACTION_OPTIONAL_TOUR = "Optional features guide";
-    public static final String SUB_OPTIONAL_TOUR = "Review what each optional feature does and why it’s off by default";
+    public static final String SUB_OPTIONAL_TOUR = "Review access and privacy settings.";
     public static final String TOUR_TITLE = "Optional features";
-    public static final String TOUR_INTRO = "Your phone is connected. Everything below is off by default — turn on only what you want, or skip and change these anytime in Settings.";
-    public static final String TOUR_FINISH = "Finish setup";
-    public static final String TOUR_SKIP = "Skip for now";
-    public static final String TOUR_SCREEN_OFF_DESC = "Lets agents use apps on the hidden virtual display while your phone is locked or in your pocket.\n\nWhy it’s useful: Run tasks from your laptop without keeping your screen awake.\n\nWhy it’s optional: Off by default so nothing runs unless your phone is unlocked.";
-    public static final String TOUR_MOBILE_DATA_DESC = "Keeps Backstage connected over 5G or LTE when you leave Wi-Fi.\n\nWhy it’s useful: Control your phone from anywhere, not just on home or work Wi-Fi.\n\nWhy it’s optional: Leaves Android’s USB debugging on while Backstage is active (turned back off whenever you pause).";
-    public static final String TOUR_BLOCKED_APPS_DESC = "Choose apps agents can never open, see, or read notifications from.\n\nWhy it’s useful: Keeps banking, password managers, and private chats off-limits on-device.\n\nWhy it’s optional: No apps are blocked until you pick them. Backstage itself is always protected.";
-    public static final String TOUR_LOCATION_DESC = "Lets agents check your current location only when a task asks for it.\n\nWhy it’s useful: Helps with nearby places, transit, and local searches. With “Allow all the time”, Backstage also reconnects on your Wi-Fi after the phone restarts.\n\nWhy it’s optional: Off until you allow it. Backstage never tracks where you go.";
-    public static final String TOUR_SHELL_DESC = "Lets coding agents run system terminal commands on this phone.\n\nWhy it’s useful: Needed for developer builds, diagnostics, and scripts.\n\nWhy it’s optional: Developer setting — terminal commands can bypass Blocked apps, so keep it off unless you need it.";
+    public static final String TOUR_INTRO = "You can change these options later in Settings.";
+    public static final String TOUR_FINISH = "Done";
+    public static final String ACCESS_CHANGE_FAILED = "Backstage could not confirm this change. Check that access is paused before you reconnect.";
+    public static final String TOUR_SCREEN_OFF_DESC = "Let agents use apps while the phone is locked or the screen is off. Some apps still require you to unlock the phone.";
+    public static final String TOUR_MOBILE_DATA_DESC = "Keep agents connected when you leave Wi-Fi. This keeps USB debugging on while Backstage runs.";
+    public static final String TOUR_BLOCKED_APPS_DESC = "Block access to selected apps and their notifications. Shared content can still appear in other apps or on the clipboard.";
+    public static final String TOUR_LOCATION_DESC = "Let agents request your location. Background location also helps Backstage identify approved Wi-Fi networks after a restart.";
+    public static final String TOUR_SHELL_DESC = "Allow system commands for development. These commands can bypass Blocked apps.";
     public static final String STATE_ON = "On";
     public static final String STATE_OFF = "Off";
     public static final String ACTION_TURN_ON = "Turn on";
     public static final String ACTION_TURN_OFF = "Turn off";
-    public static final String OFF_WIFI_BODY = "Normally, Android pauses Backstage when you leave Wi-Fi.\n\nTurn this on to stay connected on 5G or LTE. While active, Backstage leaves Android’s USB debugging switched on, and turns it back off whenever you pause access.";
-    public static final String ALLOW_SHELL_BODY = "Optional, for developers. Lets your agents run system-level terminal commands on this device.\n\nWarning: these commands can bypass your Blocked apps list. Keep this off unless a coding agent asks for it.";
+    public static final String OFF_WIFI_BODY = "Keep Backstage connected when you leave Wi-Fi. This keeps USB debugging on while Backstage runs.";
+    public static final String ALLOW_SHELL_BODY = "System commands can bypass Blocked apps and change phone settings. Only allow this if you trust every connected agent.";
     public static final String TOKEN_COPIED = "Local access key copied. Only needed for custom scripts on this device.";
     public static final String COPIED = "Copied.";
 
@@ -295,6 +295,9 @@ public final class AppCopy {
     // Setup: sign in and connection code
     public static final String SIGN_IN_BODY = "Log in with your Backstage email and password.";
     public static final String FIELD_EMAIL_CODE_HINT = "123456";
+    public static final String FIELD_MFA_CODE = "Authenticator code";
+    public static final String FIELD_MFA_CODE_HINT = "123456";
+    public static final String MFA_BODY = "Enter the 6-digit code from your authenticator app.";
     public static final String SENDING_CODE = "Sending code…";
     public static final String EMAIL_CODE_SENT = "We emailed a 6-digit code. It expires in 10 minutes.";
     public static final String SIGNING_IN = "Signing in…";
@@ -504,7 +507,7 @@ public final class AppCopy {
     public static final String DETAIL_YES = "Yes";
     public static final String DETAIL_NO = "No";
     public static final String NO_DETAILS = "No details yet.";
-    public static final String USB_COMMAND_BODY = "Only needed if you can’t use Wireless debugging. Connect this device to a computer with USB debugging turned on and run:";
+    public static final String USB_COMMAND_BODY = "Enable USB debugging. Connect to a trusted computer. Run this command once within five minutes. If it expires, open this option again.";
     public static final String PORT_DIALOG_BODY = "Backstage uses this internal port number on your device. Only change it if another app conflicts with the current port.";
     public static final String PAUSE_FIRST_TITLE = "Pause access first";
     public static final String PAUSE_FIRST_BODY = "Pause access on the Live tab before changing the local connection port.";
@@ -518,6 +521,7 @@ public final class AppCopy {
 
     // Share sheet feedback
     public static final String SHARED_TOAST = "Shared to Backstage";
+    public static final String SHARE_TOO_LARGE = "Choose files of 25 MB or less.";
     public static final String SHARE_FAILED_TOAST = "Could not share. Open Backstage and try again.";
 
     // Settings tab — manual in-app updates

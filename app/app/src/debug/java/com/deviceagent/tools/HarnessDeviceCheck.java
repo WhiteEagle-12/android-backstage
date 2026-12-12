@@ -8,7 +8,7 @@ import java.util.*;
 public final class HarnessDeviceCheck {
  private static int checks=0;
  private static void check(boolean value,String label){if(!value)throw new AssertionError(label);checks++;System.out.println("PASS "+label);}
- private static Map<String,Object> invoke(AndroidTools tools,String name,Map<String,Object> input,String session){var args=new LinkedHashMap<>(input);if(session!=null)args.put("sessionId",session);if(!Set.of("android.observe","android.wait","android.task_inspect","android.packages","android.logs","android.devices").contains(name))args.put("requestId",UUID.randomUUID().toString());var result=tools.call(name,args);if(!"succeeded".equals(result.get("outcome")))System.out.println("RECEIPT "+Json.stringify(result));return result;}
+ private static Map<String,Object> invoke(AndroidTools tools,String name,Map<String,Object> input,String session){var args=new LinkedHashMap<>(input);if(session!=null)args.put("sessionId",session);if(!Set.of("android.observe","android.wait","android.task_inspect","android.packages","android.logs","android.devices").contains(name))args.put("requestId",UUID.randomUUID().toString());var result=tools.call(name,args);if(!"succeeded".equals(result.get("outcome")))System.out.println("RECEIPT "+name+" "+result.get("code"));return result;}
  private static Map<String,Object> exists(String label){return Map.of("kind","exists","selector",Map.of("label",label));}
  @SuppressWarnings("unchecked") private static String target(Map<String,Object> view,String label){return (String)((List<Map<String,Object>>)view.get("controls")).stream().filter(c->label.equalsIgnoreCase((String)c.get("label"))).findFirst().orElseThrow().get("id");}
  @SuppressWarnings("unchecked") private static String controlLabel(Map<String,Object> view,String label){return (String)((List<Map<String,Object>>)view.get("controls")).stream().filter(c->label.equalsIgnoreCase((String)c.get("label"))).findFirst().orElseThrow().get("label");}
@@ -18,9 +18,16 @@ public final class HarnessDeviceCheck {
   try{
    if(Looper.myLooper()==null)Looper.prepareMainLooper();var context=SystemContext.create(fixture);display=new VirtualDisplayHost(context);
    tools=new AndroidTools(new LocalExecutor(display,new AccessibilityHost(),new InteractionHost(context)),fixture,"/data/local/tmp/backstage-harness-check/config.json");
-   var begun=invoke(tools,"android.task_begin",Map.of("leaseMinutes",2),null);session=(String)begun.get("sessionId");check("succeeded".equals(begun.get("outcome"))&&session!=null,"session creates a private display");
+   var begun=invoke(tools,"android.task_begin",Map.of("leaseMinutes",2),null);
+   if("screen_off_blocked".equals(begun.get("code"))&&Arrays.asList(args).contains("--private-screen-off")){
+    check(Boolean.FALSE.equals(begun.get("inputDelivered"))&&!begun.containsKey("sessionId"),"screen-off protection rejects the session by default");
+    // This isolated fixture has no daemon config. Test the second policy in memory only.
+    tools.setAllowScreenOff(true);
+    begun=invoke(tools,"android.task_begin",Map.of("leaseMinutes",2),null);
+   }
+   session=(String)begun.get("sessionId");check("succeeded".equals(begun.get("outcome"))&&session!=null,"session creates a private display");
    var opened=invoke(tools,"android.open",Map.of("package",fixture,"activity","com.deviceagent.app.EvidenceTestActivity","verify",exists("Ready"),"timeoutMs",10000),session);check("succeeded".equals(opened.get("outcome")),"open activity and generic readiness");
-   var first=invoke(tools,"android.observe",Map.of(),session);check(first.containsKey("observation")&&first.containsKey("controls")&&!first.containsKey("ui")&&!first.containsKey("ok")&&!first.containsKey("elapsedMs"),"compact canonical observation");
+   var first=invoke(tools,"android.observe",Map.of("full",true),session);check(first.containsKey("observation")&&first.containsKey("controls")&&!first.containsKey("ui")&&!first.containsKey("ok")&&!first.containsKey("elapsedMs"),"compact canonical observation");
    String checkLabel=controlLabel(first,"Check action"),selectLabel=controlLabel(first,"Select middle");
    String button=target(first,"Check action");
    var clicked=invoke(tools,"android.tap",Map.of("observation",first.get("observation"),"target",button,"verify",exists("Action observed")),session);check("succeeded".equals(clicked.get("outcome"))&&Boolean.TRUE.equals(clicked.get("inputDelivered")),"native target click and verification");
@@ -45,7 +52,53 @@ public final class HarnessDeviceCheck {
    check("succeeded".equals(reopened.get("outcome"))&&"ready".equals(reopened.get("readiness"))&&Boolean.TRUE.equals(reopened.get("launchAccepted")),"exact owned activity reopens with verified readiness");
    var foreign=invoke(tools,"android.open",Map.of("activityTaskId",2147483647),session);check(Boolean.FALSE.equals(foreign.get("inputDelivered"))&&"task_not_owned".equals(foreign.get("code")),"foreign activity cannot reopen");
    var unverified=invoke(tools,"android.open",Map.of("activityTaskId",task.get("activityTaskId")),session);check("unverified".equals(unverified.get("readiness"))&&Boolean.TRUE.equals(unverified.get("launchAccepted")),"launch acceptance does not claim readiness");
+   var recording=invoke(tools,"android.record",Map.of("operation","start","fps",5,"maxSeconds",4),session);
+   check("succeeded".equals(recording.get("outcome"))&&recording.containsKey("path"),"private recording starts");
+   String clipPath=(String)recording.get("path");
+   Thread.sleep(1600);
+    var clip=invoke(tools,"android.record",Map.of("operation","stop"),session);
+    check("stopped".equals(clip.get("state"))&&((Number)clip.get("frames")).intValue()>0,"recording stops with frames");
+    var pull=Map.<String,Object>of("operation","pull","path",clipPath,"offset",0,"length",1024);
+    var foreignClip=tools.callOwned("android.file",pull,"other");
+    check("session_not_owned".equals(foreignClip.get("code"))&&!foreignClip.containsKey("dataBase64"),"other assistants cannot read recordings");
+    var chunk=tools.call("android.file",pull);
+    check("succeeded".equals(chunk.get("outcome")),"recording can be pulled through the file tool");
+    var bytes=Base64.getDecoder().decode((String)chunk.get("dataBase64"));
+    check(bytes.length>12&&new String(bytes,4,4,java.nio.charset.StandardCharsets.US_ASCII).equals("ftyp"),"recording writes an MP4 container");
+
+   var prepared=invoke(tools,"android.tap",Map.of("selector",Map.of("label","Prepare inbox file"),"verify",exists("File ready")),session);
+   check("succeeded".equals(prepared.get("outcome")),"private fixture prepares an inbox attachment");
+   if("com.androidbackstage.launchcheck".equals(fixture)){
+    // Read only the isolated fixture's pipe. Never execute or print the script.
+    String read="content read --uri content://com.androidbackstage.launchcheck.startup/start";
+    var firstRead=LocalShell.run(read,null,5000);
+    check(firstRead.getInt("exit")==0&&firstRead.getByteArray("stdout").length>500,"private USB start is available once");
+    var secondRead=LocalShell.run(read,null,5000);
+    check(secondRead.getByteArray("stdout").length==0,"USB start refuses a second read");
+   }
+   String attachment="content://"+fixture+".shares/inbox/0123456789abcdef0123456789abcdef/test.txt";
+   tools.inbox().clear(); // Only the isolated harness directory.
+   var item=tools.inbox().add("fixture",null,"text/plain",fixture,List.of(Map.of("path",attachment,"name","test.txt")));
+   var readFile=Map.<String,Object>of("operation","pull","path",attachment,"offset",0,"length",1048576);
+   var inboxFile=tools.call("android.file",readFile);
+   check(Integer.valueOf(240*1024).equals(inboxFile.get("bytes"))||Long.valueOf(240*1024).equals(inboxFile.get("bytes")),"a large shared file returns a bounded first chunk");
+   var lastChunk=tools.call("android.file",Map.of("operation","pull","path",attachment,"offset",inboxFile.get("nextOffset"),"fileId",inboxFile.get("fileId")));
+   check("cHJpdmF0ZSBmaXh0dXJl".equals(lastChunk.get("dataBase64"))&&Boolean.TRUE.equals(lastChunk.get("eof")),"the file tool reads the final shared bytes");
+   var remove=tools.call("android.personal",Map.of("operation","inbox","itemId",item.get("itemId"),"requestId",UUID.randomUUID().toString()));
+   check(Boolean.TRUE.equals(remove.get("removed")),"the assistant removes the shared item");
+   check("file_unavailable".equals(tools.call("android.file",readFile).get("code")),"removing the item also revokes file access");
+
+   tools.privacyFence().set(List.of(fixture));
+   var blocked=invoke(tools,"android.observe",Map.of("image","always"),session);
+   check("blocked_app".equals(blocked.get("code"))&&!blocked.containsKey("image")&&!blocked.containsKey("controls"),"blocking the open fixture hides controls and pixels");
+   var prevented=invoke(tools,"android.tap",Map.of("x",80,"y",125),session);
+   check("blocked_app".equals(prevented.get("code"))&&Boolean.FALSE.equals(prevented.get("inputDelivered")),"blocked fixture receives no tap");
+   tools.privacyFence().set(List.of());
+   var disabled=invoke(tools,"android.shell",Map.of("command","exit 7"),null);
+   check("shell_disabled".equals(disabled.get("code"))&&Boolean.FALSE.equals(PrimitiveArguments.map(tools.status().get("capabilities")).get("shell")),"shell is off by default and reports unavailable");
+   tools.setAllowShell(true);
    var shell=invoke(tools,"android.shell",Map.of("command","printf output; printf error >&2; exit 7"),null);check(shell.get("exitCode").equals(7)&&shell.get("stdout").equals("output")&&shell.get("stderr").equals("error"),"shell exit and streams preserved");
+   tools.setAllowShell(false);
    if(Arrays.asList(args).contains("--location")){
     var cache=tools.call("android.location",Map.of("maxAgeMs",0,"timeoutMs",0));
     var cachedFix=PrimitiveArguments.map(cache.get("fix"));
@@ -59,6 +112,7 @@ public final class HarnessDeviceCheck {
     check("succeeded".equals(current.get("outcome"))&&((Number)fix.get("ageMs")).longValue()<=1000&&((Number)fix.get("accuracyMeters")).doubleValue()<=100,"fresh location meets requested limits");
    }
    var finished=invoke(tools,"android.task_finish",Map.of(),session);check("succeeded".equals(finished.get("outcome"))&&((List<?>)finished.get("released")).contains("display"),"finish releases owned display");
+   check(!java.nio.file.Files.exists(java.nio.file.Paths.get(clipPath)),"finish removes the recording");
    var again=invoke(tools,"android.task_finish",Map.of(),session);check(((List<?>)again.get("released")).isEmpty(),"finish is idempotent");session=null;
    System.out.println("HARNESS CHECK COMPLETE "+checks);exit=0;
   }catch(Throwable e){e.printStackTrace(System.out);}

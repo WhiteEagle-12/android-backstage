@@ -10,8 +10,9 @@ public final class ShareDeviceCheck {
   try{
    byte[] data=new byte[1048593];new Random(742).nextBytes(data);Files.write(file,data);
    var hash=java.security.MessageDigest.getInstance("SHA-256");StringBuilder hex=new StringBuilder();for(byte b:hash.digest(data))hex.append(String.format(Locale.ROOT,"%02x",b));
-   var context=SystemContext.create("com.androidbackstage.app");display=new VirtualDisplayHost(context);
-   tools=new AndroidTools(new LocalExecutor(display,new AccessibilityHost(),new InteractionHost(context)),"com.androidbackstage.app","/data/local/tmp/backstage-share-check/config.json");
+   String app=argv.length>0?argv[0]:"com.androidbackstage.app";var context=SystemContext.create(app);display=new VirtualDisplayHost(context);
+   tools=new AndroidTools(new LocalExecutor(display,new AccessibilityHost(),new InteractionHost(context)),app,"/data/local/tmp/backstage-share-check/config.json");
+   if(java.util.Arrays.asList(argv).contains("--private-screen-off"))tools.setAllowScreenOff(true);
    session=Json.string(ParityDeviceCheck.call(tools,"android.task_begin",null,Map.of("leaseMinutes",1)),"sessionId");
    var share=Map.of("mimeType","application/octet-stream","text","Share café 日本語 🙂","package",ParityDeviceCheck.FIXTURE,"activity",".ParityFixture","files",List.of(Map.of("path",file.toString(),"name","café.bin","mimeType","application/octet-stream"),Map.of("path",file.toString(),"name","second.bin","mimeType","application/octet-stream")));
    var result=ParityDeviceCheck.call(tools,"android.open",session,Map.of("share",share,"image","only"));

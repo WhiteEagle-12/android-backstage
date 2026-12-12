@@ -81,6 +81,22 @@ final class SetupFlow {
         AgentActivity.Session s = a.session;
         if (SetupRules.sameServer(s.server, SetupRules.DEFAULT_RELAY) && s.code.isEmpty() && !"manual".equals(s.page)) {
             String mode = s.authMode == null || s.authMode.isEmpty() ? "login" : s.authMode;
+            if (!s.mfaTicket.isEmpty()) {
+                heading(AppCopy.FIELD_MFA_CODE);
+                LinearLayout card = k.card(root);
+                k.body(card, AppCopy.MFA_BODY);
+                EditText code = k.field(card, AppCopy.FIELD_MFA_CODE, AppCopy.FIELD_MFA_CODE_HINT, s.mfaCode);
+                code.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+                code.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(6)});
+                code.setSaveEnabled(false);
+                code.setEnabled(!s.busy);
+                UiKit.watch(code, value -> s.mfaCode = value);
+                k.button(card, busyLabel(AppCopy.ACTION_LOG_IN), UiKit.PRIMARY, guard(a::verifyAuthenticator));
+                k.button(card, AppCopy.ACTION_BACK_TO_LOGIN, UiKit.QUIET, guard(() -> {
+                    s.mfaTicket = ""; s.mfaCode = ""; s.authMode = "login"; s.message = ""; a.renderNow();
+                }));
+                return;
+            }
             heading("signup".equals(mode) ? AppCopy.SIGN_UP_TITLE : "reset".equals(mode) ? AppCopy.ACTION_RESET_PASSWORD : AppCopy.SIGN_IN_TITLE);
             LinearLayout account = k.card(root);
             if (PhoneSignIn.pending(a)) k.body(account, AppCopy.SIGN_IN_FINISHING);
@@ -314,9 +330,6 @@ final class SetupFlow {
 
         k.space(root, 12);
         k.button(root, AppCopy.TOUR_FINISH, UiKit.PRIMARY, guard(a::finishOptionalTour));
-        if (!a.config.optionalTourDone) {
-            k.button(root, AppCopy.TOUR_SKIP, UiKit.QUIET, guard(a::finishOptionalTour));
-        }
     }
 
     private void optionalCard(String title, String badge, boolean active, String description, String buttonLabel, Runnable action) {

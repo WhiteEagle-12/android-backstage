@@ -49,7 +49,7 @@ public final class IntentCommand {
      */
     public static Map<String,Object> launchFailure(boolean exitOk,String stdout,String stderr){
         String output=(Objects.toString(stdout,"")+"\n"+Objects.toString(stderr,"")).strip();
-        boolean refused=output.lines().anyMatch(l->l.startsWith("Error:")||l.startsWith("Error type"));
+        boolean refused=java.util.Arrays.stream(output.split("\\R")).anyMatch(l->l.startsWith("Error:")||l.startsWith("Error type"));
         if(exitOk&&!refused)return null;
         if(output.length()>800)output=output.substring(0,800);
         if(refused)return Json.mapOf("ok",false,"inputDelivered",false,"code","open_failed","error","Android did not start the activity. Read output for the reason.","output",output);
